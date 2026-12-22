@@ -27,6 +27,9 @@ class Platform
     public const NETWORK = 'network';
     public const EVERY_SITE = 'every';
 
+    /** How many sites {@see eachSite} reads at once. */
+    private const SITES_PAGE = 100;
+
     /** @var callable():int */
     private $clock;
 
@@ -710,7 +713,9 @@ class Platform
     }
 
     /**
-     * Does a step in each site it is for. So far that is the current one, whatever the scope.
+     * Does a step in each site it is for, with that site as WordPress's current one; without
+     * multisite, once. The sites are read in pages, so a large network's list never has to fit
+     * in memory at once.
      *
      * @param string            $scope {@see THIS_SITE}, {@see NETWORK} or {@see EVERY_SITE}.
      * @param callable():void   $step  What to do. An exception ends the walk, in the site the
@@ -719,7 +724,22 @@ class Platform
      */
     public function eachSite(string $scope, callable $step): void
     {
-        $step();
+        if ($scope === self::THIS_SITE || !$this->isMultisite()) {
+            $step();
+            return;
+        }
+        $query = ['fields' => 'ids', 'number' => self::SITES_PAGE, 'orderby' => 'id', 'order' => 'ASC']
+            + ($scope === self::NETWORK ? ['network_id' => get_current_network_id()] : []);
+        for ($offset = 0; ($ids = (array)get_sites(['offset' => $offset] + $query)) !== []; $offset += self::SITES_PAGE) {
+            foreach ($ids as $id) {
+                switch_to_blog((int)$id);
+                try {
+                    $step();
+                } finally {
+                    restore_current_blog();
+                }
+            }
+        }
     }
 
     /**

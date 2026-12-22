@@ -1,0 +1,240 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Minos\WordPress\Tests\Unit;
+
+use Minos\WordPress\Consent;
+use Minos\WordPress\Log;
+use Minos\WordPress\ReportSender;
+use Minos\WordPress\Settings;
+use Minos\WordPress\Uninstaller;
+use WpStub;
+
+/**
+ * Shared rule R7 on a multisite network: `uninstall.php` and a network-wide deactivation run
+ * once, for every site, and each site has a key of its own that only it can withdraw with.
+ */
+final class NetworkTest extends ReportTestCase
+{
+    /** The network's administrator; each site has another. */
+    private const NETWORK_ADMIN = 'siec@example.invalid';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        WpStub::$networkOptions['admin_email'] = self::NETWORK_ADMIN;
+    }
+
+    public function testDeletingThePluginWithdrawsInEverySiteAndCleansEverySite(): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 2]);
+        self::withdrawn();
+        self::withdrawn();
+        self::withdrawn();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([self::key(1), self::key(2), self::key(3)], self::keysOfTheWithdrawals(),
+            'the files go from every network');
+        self::assertSame([], WpStub::$mails);
+        self::assertSame('', $this->serverLog());
+        foreach ([1, 2, 3] as $site) {
+            self::assertSame(['admin_email'], array_keys($this->optionsOf($site)), "site {$site}");
+        }
+        self::assertSame([1, []], [WpStub::$site, WpStub::$switched], 'back in the site it began in');
+    }
+
+    public function testASiteWhoseWithdrawalIsNotConfirmedIsNamedToTheNetworksAdministrator(): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 1]);
+        self::withdrawn();
+        self::refusal(502, 'wycofanie_nieudane');
+        self::withdrawn();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertCount(3, WpStub::$requests);
+        self::assertCount(1, WpStub::$mails, 'one e-mail, not one a site');
+        [$to, , $text] = WpStub::$mails[0];
+        self::assertSame(self::NETWORK_ADMIN, $to);
+        self::assertStringContainsString('https://site2.example/', $text);
+        self::assertStringNotContainsString('https://site1.example/', $text);
+        self::assertStringNotContainsString('https://site3.example/', $text);
+        self::assertStringNotContainsString('wgb2b_', $text);
+        self::assertStringContainsString('sites: 1', $this->serverLog());
+        self::assertSame(['admin_email'], array_keys($this->optionsOf(2)));
+    }
+
+    /** A gateway that does not answer: the total is bounded, and every site is still cleaned. */
+    public function testTheWithdrawalsTakeABoundedTotalTimeAndTheRestIsToldAndCleaned(): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 1, 4 => 1, 5 => 1]);
+        $began = $this->now;
+        add_filter('pre_http_request', function ($answer, $args) {
+            $this->now += min(9, $args['timeout']);
+            WpStub::networkFailure();
+            return $answer;
+        }, 10, 2);
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([10, 10, 10, 3], array_map(static function (array $request): int {
+            return $request['args']['timeout'];
+        }, WpStub::$requests), 'the last one gets what is left');
+        self::assertSame(Consent::TOTAL_S, $this->now - $began);
+        foreach ([1, 2, 3, 4, 5] as $site) {
+            self::assertStringContainsString("https://site{$site}.example/", WpStub::$mails[0][2]);
+            self::assertSame(['admin_email'], array_keys($this->optionsOf($site)), "site {$site}");
+        }
+    }
+
+    public function testASiteThatNeverConsentedSendsNothingAndIsNotNamed(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        WpStub::$sites[2]['data']['options'] = ['admin_email' => 'x@example.invalid', Settings::KEY_OPTION => self::key(2),
+            Settings::OPTION => Settings::defaults()];
+        WpStub::networkFailure();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([self::key(1)], self::keysOfTheWithdrawals());
+        self::assertStringNotContainsString('https://site2.example/', WpStub::$mails[0][2]);
+        self::assertSame(['admin_email'], array_keys($this->optionsOf(2)));
+    }
+
+    /** Shared rule F6: a site whose tables fail stops no other, and is named. */
+    public function testASiteThatFailsStopsNoOther(): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 1]);
+        add_filter('query', static function ($query) {
+            if (WpStub::$site === 2) {
+                throw new \RuntimeException('sekret w wyjątku');
+            }
+            return $query;
+        });
+        self::withdrawn();
+        self::withdrawn();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([self::key(1), self::key(3)], self::keysOfTheWithdrawals());
+        self::assertStringContainsString('https://site2.example/', WpStub::$mails[0][2]);
+        self::assertSame(['admin_email'], array_keys($this->optionsOf(3)));
+        self::assertStringContainsString('data of https://site2.example/', $this->serverLog());
+        self::assertStringNotContainsString('sekret', $this->serverLog() . WpStub::$mails[0][2]);
+    }
+
+    public function testDeactivatingForTheNetworkWithdrawsInItsSitesOnly(): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 2]);
+        self::withdrawn();
+        WpStub::networkFailure();
+
+        call_user_func(WpStub::$lifecycle['deactivate'], true);
+
+        self::assertSame([self::key(1), self::key(2)], self::keysOfTheWithdrawals());
+        self::assertSame(self::NETWORK_ADMIN, WpStub::$mails[0][0]);
+        self::assertStringContainsString('https://site2.example/', WpStub::$mails[0][2]);
+        self::assertStringNotContainsString('https://site1.example/', WpStub::$mails[0][2]);
+        self::assertContains(Log::WITHDRAWAL_UNCONFIRMED, array_column($this->optionsOf(2)[Log::OPTION], 'code'));
+        self::assertArrayNotHasKey(Log::OPTION, $this->optionsOf(1));
+        self::assertArrayNotHasKey(Settings::LEAVING_OPTION, $this->optionsOf(3), 'another network keeps the plugin');
+        self::assertArrayHasKey(Settings::KEY_OPTION, $this->optionsOf(2), 'a deactivation deletes nothing');
+
+        // Kept in site 2, and sent once the plugin is active again there.
+        call_user_func(WpStub::$lifecycle['activate'], true);
+        self::assertArrayNotHasKey(Settings::LEAVING_OPTION, $this->optionsOf(1));
+        WpStub::enter(2);
+        self::assertFalse($this->plugin->settings->leaving());
+        self::assertCount(1, $this->open());
+        $this->now += 60;
+        self::withdrawn();
+        $this->runReports();
+        self::assertSame([], $this->open());
+        self::assertSame(self::key(2), end(WpStub::$requests)['args']['headers']['X-Gateway-Key']);
+    }
+
+    /** No site may send a text while the others' withdrawals are waited for. */
+    public function testEverySiteStopsItsTextsBeforeTheFirstRequest(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        $leaving = [];
+        $this->during(ReportSender::WITHDRAWAL_PATH, function () use (&$leaving): void {
+            foreach ([1, 2] as $site) {
+                switch_to_blog($site);
+                $leaving[$site] = [$this->plugin->settings->leaving(), self::events(ReportSender::HOOK)];
+                restore_current_blog();
+            }
+        });
+
+        call_user_func(WpStub::$lifecycle['deactivate'], true);
+
+        self::assertSame([1 => [true, []], 2 => [true, []]], $leaving);
+    }
+
+    /** Deactivated in one site, by its own administrator. */
+    public function testDeactivatingInOneSiteLeavesTheOthersAlone(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        WpStub::networkFailure();
+
+        call_user_func(WpStub::$lifecycle['deactivate'], false);
+
+        self::assertSame([self::key(1)], self::keysOfTheWithdrawals());
+        self::assertSame('admin1@example.invalid', WpStub::$mails[0][0]);
+        self::assertArrayNotHasKey(Settings::LEAVING_OPTION, $this->optionsOf(2));
+    }
+
+    /**
+     * A network where every site relayed a text under its own key, in site 1.
+     *
+     * @param array<int,int> $networks Site id → its network's id.
+     */
+    private function sites(array $networks): void
+    {
+        WpStub::network($networks);
+        foreach (array_keys($networks) as $site) {
+            WpStub::enter($site);
+            $this->configure(['report_consent' => true]);
+            WpStub::$options[Settings::KEY_OPTION] = self::key($site);
+            WpStub::$options['admin_email'] = "admin{$site}@example.invalid";
+            $this->plugin->reports->markRelayed(Settings::fingerprintOf(self::key($site)), 'minos_moderation_report_1_0_1');
+            do_action('init');
+            self::assertCount(1, $this->plugin->reports->relayed(), 'the scenario');
+        }
+        WpStub::enter(1);
+        WpStub::$requests = [];
+    }
+
+    private static function key(int $site): string
+    {
+        return 'wgb2b_testowy_klucz_witryny_' . $site;
+    }
+
+    /**
+     * What a site stores.
+     *
+     * @return array<string,mixed> Its options.
+     */
+    private function optionsOf(int $site): array
+    {
+        switch_to_blog($site);
+        $options = WpStub::$options;
+        restore_current_blog();
+        return $options;
+    }
+
+    /**
+     * The key each withdrawal of everything went under, in order.
+     *
+     * @return array<int,string>
+     */
+    private static function keysOfTheWithdrawals(): array
+    {
+        self::assertSame(count(WpStub::$requests), count(self::sentTo(ReportSender::WITHDRAWAL_PATH)));
+        return array_map(static function (array $request): string {
+            return $request['args']['headers']['X-Gateway-Key'];
+        }, WpStub::$requests);
+    }
+}

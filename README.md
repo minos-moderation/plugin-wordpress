@@ -43,7 +43,8 @@ WordPressa do decyzji człowieka. **Ponowne włączenie** wysyła te, których n
 nie rozstrzygnął, do oceny jeszcze raz (jako nową wersję, przez WP-Cron), z nowym czasem
 oczekiwania — nie trafiają hurtem do trybu „Gdy brak werdyktu”. Wyłączona wtyczka nadal
 usuwa po 30 dniach swoje dane o rozstrzygniętych komentarzach (patrz „Przechowywanie
-danych”).
+danych”) i nadal wysyła do bramy wycofanie zgody na przekazywanie tekstów, dopóki brama go
+nie potwierdzi (patrz „Zgłaszanie błędnych werdyktów”).
 
 ## Adres webhooka
 
@@ -78,13 +79,14 @@ za udane i werdykt przepadnie.
 |---|---|---|
 | Moderacja włączona | wyłączona | Włącza wstrzymywanie i wysyłanie komentarzy. Bez poprawnego klucza i sekretu nowe komentarze trafiają od razu do trybu „Gdy brak werdyktu”. Po wyłączeniu wtyczka nic nie robi (patrz wyżej). |
 | Adres bramy | `https://gateway.wergiliusz.app` | Zmieniaj tylko na polecenie operatora. Wymagane `https://` (`http://` tylko dla `localhost` — do testów z atrapą bramy). |
-| Klucz API | — | `wgb2b_…`. Po zapisaniu strona pokazuje tylko jego początek; puste pole przy zapisie zostawia zapisany klucz. |
+| Klucz API | — | `wgb2b_…`. Po zapisaniu strona pokazuje tylko jego początek; puste pole przy zapisie zostawia zapisany klucz. Klucza, pod którym przekazano teksty do sprawdzenia, nie da się zmienić przed ich wycofaniem (patrz „Zgłaszanie błędnych werdyktów”). |
 | Sekret webhooka | — | Służy wyłącznie do sprawdzania podpisu werdyktów i nigdy nie jest wysyłany. Strona pokazuje tylko jego początek. |
 | Profil oceny | `forum_adult` | `forum_adult` — forum dla dorosłych; `forum_teen` — forum dla dzieci i młodzieży. Klucz musi mieć dostęp do wybranego profilu. |
 | Gdy brak werdyktu | fail-closed | Co zrobić z komentarzem bez werdyktu: **fail-open** — opublikować, **fail-closed** — zostawić do ręcznej moderacji. Patrz niżej. |
 | Czas oczekiwania na werdykt | 20 min (od 20 do 1440) | Po tym czasie komentarz bez werdyktu trafia do trybu „Gdy brak werdyktu”. Brama próbuje doręczyć werdykt do chwili krótko przed upływem 15 minut od przyjęcia komentarza (przy domyślnych ustawieniach bramy ok. 12 minut), stąd najmniej 20 minut. Werdykt, który nadejdzie później, jest stosowany do komentarza opublikowanego przy fail-open (patrz niżej); komentarz wstrzymany przy fail-closed zostaje w moderacji i czeka na decyzję człowieka. |
 | Komentarz ocenzurowany | opublikuj wersję zamaskowaną | Opublikować tekst z fragmentami zastąpionymi znakami `█` albo zostawić komentarz do ręcznej moderacji. Oryginał zostaje zachowany w danych komentarza. Komentarz dłuższy niż 3000 znaków, komentarz z formatowaniem lub odnośnikami i komentarz, którego wersja zamaskowana nie pasuje do wysłanego tekstu, zawsze zostaje do moderacji (z wersją zamaskowaną w kolumnie **Minos**). |
 | Komentarz zablokowany | zostaw do ręcznej moderacji | Zostawić do moderacji albo oznaczyć jako spam. Komentarz z sygnałem wsparcia zawsze zostaje do moderacji (patrz „Sygnał wsparcia”). |
+| Przekazuj tekst do sprawdzenia przez człowieka | **wyłączone** | Zgoda na wysyłanie **tekstu komentarza** razem ze zgłoszeniem błędnego werdyktu — patrz „Zgłaszanie błędnych werdyktów”. Włącza ją wyłącznie człowiek, nigdy instalacja ani aktualizacja. Wyłączenie cofa zgodę. |
 | Pokazuj informację | włączona | Informacja pod formularzem komentarza (RODO), patrz niżej. |
 | Treść informacji | tekst domyślny | Zwykły tekst; puste pole oznacza tekst domyślny. |
 
@@ -250,9 +252,73 @@ Wysyłane są wyłącznie:
 identyfikator użytkownika, adres strony autora ani dane przeglądarki. Adres e-mail służy
 tylko do lokalnego sprawdzenia „czy to pierwszy komentarz” i nie opuszcza serwera.
 
+Osobno, dopiero po decyzji moderatora, wysyłane są zgłoszenia błędnych werdyktów: etykiety
+i numer komentarza, a jego tekst tylko za zgodą — patrz „Zgłaszanie błędnych werdyktów”.
+
 Klucz API trafia wyłącznie do bramy (nagłówek `X-Gateway-Key`). Klucz i sekret nigdy nie
 pojawiają się w dzienniku ani w komunikatach — strona ustawień pokazuje tylko ich
 początek.
+
+## Zgłaszanie błędnych werdyktów
+
+Gdy moderator zdecyduje inaczej niż brama, wtyczka zgłasza jej to jako błędny werdykt. Brama
+liczy takie zgłoszenia, żeby mierzyć, jak często się myli.
+
+**Co jest zgłaszane.** Dwie decyzje osoby, która może moderować komentarze:
+
+- **zatwierdzenie** komentarza, który brama zablokowała (`zablokowane` → `bezpieczne`);
+- **zdjęcie ze strony** komentarza, który brama przepuściła — cofnięcie zatwierdzenia,
+  oznaczenie jako spam, przeniesienie do kosza albo usunięcie na stałe z pominięciem kosza
+  (`bezpieczne` lub `ocenzurowane` → `zablokowane`).
+
+Jedna decyzja to jedno zgłoszenie: dalsza droga tego samego komentarza (ze spamu do kosza,
+opróżnienie kosza) niczego nie dodaje, a odwrócenie decyzji i ponowne jej podjęcie to nowa
+decyzja. **Nie są zgłaszane:** komentarze bez werdyktu („nieocenione”, po czasie
+oczekiwania), działania samej wtyczki i WP-Cron, decyzje osób bez prawa moderowania (także
+autora wpisu, który usuwa komentarz pod własnym wpisem), decyzje o własnym komentarzu,
+komentarze znikające razem z usuwanym wpisem, zatwierdzenie komentarza „ocenzurowane”
+wstrzymanego do moderacji, zdjęcie komentarza dłuższego niż 3000 znaków (brama oceniła tylko
+początek) ani nic, gdy moderacja jest wyłączona. Wtyczka nie zna powodu decyzji: komentarz
+usunięty z innego powodu niż jego treść (np. na prośbę autora) też zostanie zgłoszony, podobnie
+jak komentarz, który w czasie sesji moderatora przeniesie do spamu inna wtyczka.
+
+**Co opuszcza stronę bez zgody:** identyfikator komentarza (`wp:<numer>`), oznaczenie wersji
+werdyktu, etykieta bramy (kwalifikacja i kategoria), etykieta wynikająca z decyzji moderatora
+i profil oceny. Żadnego tekstu, żadnych danych autora ani moderatora.
+
+**Co dochodzi za zgodą** („Przekazuj tekst do sprawdzenia przez człowieka”, domyślnie
+**wyłączone**): tekst komentarza dokładnie taki, jaki został oceniony (najwyżej 3000 znaków).
+Trafia do bramy, a ona przekazuje go do sprawdzenia przez człowieka po stronie usługi Minos
+i sama go nie zachowuje. Tekst może zawierać dane osobowe, które ktoś w nim wpisał. Tekst
+komentarza zmienionego po ocenie nie jest wysyłany (zgłoszenie idzie bez niego). Zgoda jest
+sprawdzana w chwili decyzji i jeszcze raz w chwili **wysłania**. Zanim ją włączysz, uzupełnij
+politykę prywatności strony i — jeśli masz własny tekst informacji pod formularzem — także ten
+tekst.
+
+**Wysyłka i ponawianie.** Zgłoszenia wysyła WP-Cron (co 5 minut), nigdy w trakcie działania
+moderatora. Odpowiedź HTTP 200 kończy sprawę; jeśli brama poda przy tym, że tekst nie został
+przyjęty do sprawdzenia (`odrzucone`), strona ustawień mówi, że tekst przepadł. Po odpowiedzi
+429, 408, 5xx albo jej braku to samo zgłoszenie jest ponawiane po czasie podanym przez bramę,
+a bez niego po 1, 2, 4… minutach, najwyżej po godzinie — do 30 dni od decyzji, potem jest
+usuwane. Każda inna odmowa to błąd konfiguracji: zgłoszenie nie jest ponawiane, a administrator
+widzi komunikat z kodem. Przy wyłączonej moderacji zgłoszenia czekają (też do 30 dni).
+
+**Cofnięcie zgody.** Wyłączenie ustawienia usuwa teksty z czekających zgłoszeń i wysyła do
+bramy wycofanie wszystkich przekazanych tekstów (przez WP-Cron, zwykle w kilka minut). Wtyczka
+ponawia je — także przy wyłączonej moderacji — aż brama je potwierdzi; strona ustawień
+pokazuje, że czeka. Gdy brama je odrzuci (np. zły klucz), administrator widzi komunikat,
+a wtyczka próbuje dalej co godzinę. Jedyny wyjątek: wycofanie, na które brama odpowiada, że nie
+zna klucza (`401`, `brak_klucza`), jest zapominane po 30 dniach, bo żaden klucz go już nie wyśle.
+Tekst **jednego** komentarza moderator wycofa odnośnikiem „Minos: wycofaj tekst ze
+sprawdzania” pod komentarzem na liście komentarzy (widać go do 30 dni po ocenie, dopóki
+komentarz istnieje).
+
+**Zanim klucz zostanie zmieniony albo unieważniony, wyłącz zgodę i poczekaj na potwierdzenie.**
+Klucz wycofuje tylko teksty przekazane pod nim, a unieważniony nie wycofa niczego — teksty
+zostają wtedy u recenzentów do końca ich okresu przechowywania. Dlatego strona ustawień nie
+przyjmie nowego klucza, dopóki teksty przekazane pod obecnym nie są wycofane (chyba że brama
+sama odpowiedziała, że obecnego klucza nie zna). Klucz podmieniony poza stroną ustawień
+zostawia wycofanie czekające na poprzedni klucz; komunikat w panelu mówi, co zrobić.
 
 ## Informacja pod formularzem (RODO)
 
@@ -264,6 +330,12 @@ Pod formularzem komentarza wtyczka pokazuje informację (domyślnie):
 > ocenę w kolejce usługi najwyżej 30 minut, a gdy ocena się nie powiedzie, jego fragment
 > może pozostać w zaszyfrowanym dzienniku błędów do 72 godzin. Szczegóły w polityce
 > prywatności tej strony.
+
+Gdy włączona jest zgoda „Przekazuj tekst do sprawdzenia przez człowieka”, domyślna informacja
+kończy się dodatkowym zdaniem:
+
+> Gdy moderator uzna automatyczną ocenę za błędną, tekst komentarza może zostać przekazany do
+> sprawdzenia przez człowieka po stronie usługi Minos.
 
 Tekst można zmienić albo wyłączyć w ustawieniach. Nie jest pokazywany osobom, których
 komentarze nie są wysyłane (moderatorom), ani wtedy, gdy moderacja jest wyłączona albo
@@ -281,13 +353,22 @@ ostateczne brzmienie uzgodnione z polityką prywatności usługi Minos.
 
 Przy komentarzu (w danych `_minos_*`) wtyczka przechowuje: stan oceny, werdykt i kategorie,
 sygnał wsparcia, oryginał komentarza opublikowanego w wersji zamaskowanej, wersję
-zamaskowaną komentarza wstrzymanego do moderacji oraz dane techniczne (czasy, skrót
+zamaskowaną komentarza wstrzymanego do moderacji, ostatnią decyzję moderatora (samą etykietę,
+bez tego, kto ją podjął) oraz dane techniczne (czasy, profil, wersja werdyktu, skrót
 wysłanego tekstu). **30 dni po rozstrzygnięciu** komentarza (werdykt albo tryb „Gdy brak
 werdyktu”) wtyczka usuwa wszystkie te dane — także oryginał — co godzinę, przez WP-Cron,
 również gdy moderacja jest wyłączona (ale nie gdy wtyczka jest dezaktywowana — patrz
 „Wyłączenie i usunięcie”). Sam komentarz zostaje bez zmian: wersja zamaskowana
 pozostaje opublikowana, a kolumna **Minos** pokazuje odtąd „—”. Dane komentarzy, które
 wciąż czekają na werdykt, nie są usuwane.
+
+Zgłoszenia błędnych werdyktów czekające na wysłanie (z tekstem komentarza tylko przy włączonej
+zgodzie) leżą w opcjach WordPressa `minos_moderation_report_*`: znikają od razu po przyjęciu
+przez bramę, a najpóźniej 30 dni po decyzji — także wtedy, gdy komentarz usunięto wcześniej.
+Wycofania zgody (`minos_moderation_withdrawal_*`) zostają do potwierdzenia przez bramę i 30 dni
+po nim, a informacja, że pod danym kluczem przekazano teksty (`minos_moderation_relayed_*`:
+czas i skrót klucza, nigdy sam klucz ani tekst) — do potwierdzonego wycofania. Tekst już
+przekazany do sprawdzenia przechowuje usługa Minos według własnych zasad, nie wtyczka.
 
 ## Sygnał wsparcia
 
@@ -368,11 +449,19 @@ doręcza werdykt ponownie i nie przepada on po cichu.
   dane `_minos_*` (także oryginały komentarzy opublikowanych w wersji zamaskowanej)
   zostają do ponownej aktywacji, która wznawia usuwanie, albo do usunięcia wtyczki, które
   kasuje je wszystkie. Uwzględnij to w polityce prywatności, jeśli dezaktywujesz wtyczkę
-  na dłużej.
+  na dłużej. Jeśli zgoda na przekazywanie tekstów jest włączona albo jakiś tekst już
+  przekazano, dezaktywacja próbuje raz (najwyżej 10 sekund) wycofać wszystkie przekazane
+  teksty; wycofanie, którego brama nie potwierdzi, czeka do ponownej aktywacji.
+- **Przed usunięciem** wyłącz zgodę na przekazywanie tekstów (jeśli była włączona) i poczekaj,
+  aż ze strony ustawień zniknie informacja o czekającym wycofaniu. Samo usuwanie też próbuje
+  wycofać wszystko: wysyła jedno zapytanie i czeka na odpowiedź **najwyżej 10 sekund**. Nie
+  blokuje to usunięcia — jeśli brama nie potwierdzi, nikt już wycofania nie ponowi, a przekazane
+  teksty zostają u recenzentów do końca ich okresu przechowywania. Administrator dostaje wtedy
+  e-mail (na adres z Ustawienia → Ogólne) z prośbą o kontakt z operatorem usługi Minos.
 - **Usunięcie** wtyczki kasuje jej ustawienia (w tym klucz i sekret), dziennik, zadania
   i wszystkie dane `_minos_*` przy komentarzach. Komentarze zostają: opublikowana wersja
   zamaskowana pozostaje zamaskowana (oryginał znika razem z danymi wtyczki), a czekające —
-  w moderacji.
+  w moderacji. Czekające zgłoszenia błędnych werdyktów przepadają.
 
 ## Dla programistów
 

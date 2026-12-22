@@ -492,6 +492,27 @@ final class WithdrawalTest extends ReportTestCase
         self::assertStringContainsString('możesz zmienić już teraz', $this->notices());
     }
 
+    /** The gateway knew the key again after that refusal: only it can withdraw the new text. */
+    public function testATextThatLeftAfterTheKeyWasRefusedLocksTheKeyAgain(): void
+    {
+        $other = 'wgb2b_inny_klucz_00000000000000000';
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        self::refusal(401, 'brak_klucza');
+        $this->runReports();
+        self::assertSame($other, $this->page()->sanitizeKey($other), 'the scenario: the refusal released the key');
+
+        $this->now += 60;
+        $this->save(['report_consent' => true]);
+        $this->restored('Komentarz przekazany po odmowie.');
+        self::counted('przekazane');
+        $this->runReports();
+
+        self::assertCount(1, self::textsSent(), 'the scenario: a text left under the key again');
+        self::assertTrue(ReportQueue::isHopeless($this->open()[0]), 'the scenario: the refusal still stands');
+        self::assertSame(self::KEY, $this->page()->sanitizeKey($other));
+    }
+
     /**
      * @return array<string,array{0:int,1:array<string,mixed>,2:bool}> An answer to a report with
      *     a text, and whether the text may be at the review.

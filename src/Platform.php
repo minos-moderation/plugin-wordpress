@@ -66,6 +66,57 @@ class Platform
     }
 
     /**
+     * Writes an option that must not be lost, or throws. `update_option` answers `false` both
+     * for a write the database refused and for a value that is stored already, so a `false`
+     * is read back, past the caches.
+     *
+     * @param string $name  The option.
+     * @param mixed  $value The value.
+     * @return void
+     * @throws \RuntimeException When the value is not stored. Its message names the option only.
+     */
+    public function storeOption(string $name, $value): void
+    {
+        if (update_option($name, $value, false) || $this->freshOption($name, null) === $value) {
+            return;
+        }
+        throw new \RuntimeException('The option ' . $name . ' was not stored.');
+    }
+
+    /**
+     * Reads an option as the database holds it now. WordPress keeps the options a request
+     * read before, so a long WP-Cron run would not see what another request changed since.
+     *
+     * @param string $name       The option.
+     * @param mixed  $default    What a missing option reads as.
+     * @param bool   $autoloaded Whether it is one WordPress loads on every request: those are
+     *     cached together.
+     * @return mixed The value.
+     */
+    public function freshOption(string $name, $default = false, bool $autoloaded = false)
+    {
+        foreach (array_merge($autoloaded ? ['alloptions'] : [], ['notoptions', $name]) as $key) {
+            wp_cache_delete($key, 'options');
+        }
+        return get_option($name, $default);
+    }
+
+    /**
+     * The options whose names start so, in the order they were created.
+     *
+     * @param string $prefix The start of the names.
+     * @return array<int,string> The names.
+     */
+    public function optionNames(string $prefix): array
+    {
+        global $wpdb;
+        return array_map('strval', (array)$wpdb->get_col($wpdb->prepare(
+            "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s ORDER BY option_id",
+            $wpdb->esc_like($prefix) . '%'
+        )));
+    }
+
+    /**
      * Creates an option unless it exists; used to create the secrets non-autoloaded.
      *
      * @param string $name  The option.
@@ -230,6 +281,27 @@ class Platform
     public function currentUserCan(string $capability): bool
     {
         return (bool)current_user_can($capability);
+    }
+
+    /**
+     * The signed-in user of this request.
+     *
+     * @return int The user id, or 0 for nobody.
+     */
+    public function currentUserId(): int
+    {
+        return (int)get_current_user_id();
+    }
+
+    /**
+     * Whether this request is a WP-Cron run. It may carry a person's cookies
+     * (`ALTERNATE_WP_CRON`), but what it does is nobody's decision.
+     *
+     * @return bool The answer.
+     */
+    public function doingCron(): bool
+    {
+        return (bool)wp_doing_cron();
     }
 
     /**
@@ -500,6 +572,19 @@ class Platform
     public function notifyModerator(int $id): void
     {
         wp_new_comment_notify_moderator($id);
+    }
+
+    /**
+     * An e-mail to the site's administration address, for what no admin page can show any
+     * more (the plugin is being deleted).
+     *
+     * @param string $subject The subject.
+     * @param string $text    The text.
+     * @return void
+     */
+    public function mailAdministrator(string $subject, string $text): void
+    {
+        wp_mail((string)get_option('admin_email', ''), $subject, $text);
     }
 
     /**

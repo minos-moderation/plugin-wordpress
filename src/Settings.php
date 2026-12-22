@@ -86,6 +86,8 @@ final class Settings
             'blocked_mode'   => self::HOLD,
             'notice_enabled' => true,
             'notice_text'    => '',
+            // Shared rule R3: only a person switches it on, never an install or an update.
+            'report_consent' => false,
         ];
     }
 
@@ -141,6 +143,7 @@ final class Settings
             'blocked_mode'   => $pick('blocked_mode', [self::HOLD, self::BLOCKED_SPAM]),
             'notice_enabled' => ($raw['notice_enabled'] ?? true) === true,
             'notice_text'    => is_string($raw['notice_text'] ?? null) ? $raw['notice_text'] : '',
+            'report_consent' => ($raw['report_consent'] ?? false) === true,
         ];
     }
 
@@ -166,6 +169,50 @@ final class Settings
     public function usable(): bool
     {
         return self::validKey($this->apiKey()) && self::validSecret($this->webhookSecret());
+    }
+
+    /**
+     * Whether the forum consents to hand a comment's text to human review with the report of
+     * a wrong verdict (shared rule R3).
+     *
+     * @return bool The answer.
+     */
+    public function consent(): bool
+    {
+        return $this->all()['report_consent'];
+    }
+
+    /**
+     * {@see consent} as the database holds it now, whatever this request read before: a text
+     * must not leave on a consent another request has withdrawn since.
+     *
+     * @return bool The answer.
+     */
+    public function consentNow(): bool
+    {
+        $stored = $this->wp->freshOption(self::OPTION, [], true);
+        return self::normalise(is_array($stored) ? $stored : [])['report_consent'];
+    }
+
+    /**
+     * The key's fingerprint: tells which key a text left under without storing the key again.
+     *
+     * @return string SHA-256, hex, or '' without a usable key.
+     */
+    public function fingerprint(): string
+    {
+        return self::fingerprintOf($this->apiKey());
+    }
+
+    /**
+     * {@see fingerprint} of any key.
+     *
+     * @param string $key The key.
+     * @return string SHA-256, hex, or '' for a value that is no key.
+     */
+    public static function fingerprintOf(string $key): string
+    {
+        return self::validKey($key) ? hash('sha256', $key) : '';
     }
 
     /**
@@ -203,12 +250,26 @@ final class Settings
     /**
      * The notice under the comment form.
      *
-     * @return string Plain text; the default when the administrator left it empty.
+     * @return string Plain text; the default when the administrator left it empty, which
+     *     then also says that a person may read the text while {@see consent} is on.
      */
     public function noticeText(): string
     {
         $text = trim((string)$this->all()['notice_text']);
-        return $text !== '' ? $text : self::defaultNotice();
+        if ($text !== '') {
+            return $text;
+        }
+        return self::defaultNotice() . ($this->consent() ? ' ' . self::consentNotice() : '');
+    }
+
+    /**
+     * What the default notice adds while the forum hands texts to human review.
+     *
+     * @return string Polish plain text.
+     */
+    public static function consentNotice(): string
+    {
+        return __('Gdy moderator uzna automatyczną ocenę za błędną, tekst komentarza może zostać przekazany do sprawdzenia przez człowieka po stronie usługi Minos.', 'minos-moderation');
     }
 
     /**

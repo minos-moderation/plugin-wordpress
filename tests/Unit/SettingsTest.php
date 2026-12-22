@@ -105,6 +105,7 @@ final class SettingsTest extends PluginTestCase
             'failure_mode' => Settings::FAIL_OPEN, 'timeout_min' => Settings::MIN_TIMEOUT_MIN,
             'censored_mode' => Settings::HOLD, 'blocked_mode' => Settings::BLOCKED_SPAM,
             'notice_enabled' => false, 'notice_text' => 'Własna informacja',
+            'report_consent' => false,
         ], $saved);
         self::assertSame([], WpStub::$settingsErrors);
     }

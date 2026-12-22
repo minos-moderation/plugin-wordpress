@@ -38,6 +38,18 @@ final class WpStub
     /** @var array<string,bool> Whether each option was created autoloaded. */
     public static $autoload = [];
 
+    /**
+     * @var array<string,mixed> What this request read of an option before another request
+     *     changed it: `get_option` answers it until `wp_cache_delete` drops it, as core's cache.
+     */
+    public static $staleOptions = [];
+
+    /** @var bool What `wp_doing_cron()` answers. */
+    public static $doingCron = false;
+
+    /** @var array<int,array{0:string,1:string,2:string}> Every `wp_mail`: to, subject, text. */
+    public static $mails = [];
+
     /** @var array<int,array<string,string>> Comment id → the `wp_comments` row. */
     public static $comments = [];
 
@@ -131,6 +143,9 @@ final class WpStub
     {
         self::$options = [];
         self::$autoload = [];
+        self::$staleOptions = [];
+        self::$doingCron = false;
+        self::$mails = [];
         self::$comments = [];
         self::$meta = [];
         self::$requests = [];
@@ -377,14 +392,64 @@ class WP_REST_Response
 
 function get_option($name, $default = false)
 {
+    if (array_key_exists($name, WpStub::$staleOptions)) {
+        return WpStub::$staleOptions[$name];
+    }
     return array_key_exists($name, WpStub::$options) ? WpStub::$options[$name] : $default;
 }
 
-/** As core: an unchanged value writes nothing; a change fires `update_option_{$name}`. */
+/** Core's object cache, as far as the options go: `alloptions` holds the autoloaded ones. */
+function wp_cache_delete($key, $group = '')
+{
+    if ($group === 'options') {
+        foreach (array_keys(WpStub::$staleOptions) as $name) {
+            if ($name === $key || ($key === 'alloptions' && (WpStub::$autoload[$name] ?? true))) {
+                unset(WpStub::$staleOptions[$name]);
+            }
+        }
+    }
+    return true;
+}
+
+/** The one query the plugin asks `$wpdb` itself: option names by their start. */
+final class WpStubDb
+{
+    /** @var string */
+    public $options = 'wp_options';
+
+    public function esc_like($text)
+    {
+        return addcslashes($text, '_%\\');
+    }
+
+    public function prepare($query, ...$args)
+    {
+        return vsprintf(str_replace('%s', "'%s'", $query), $args);
+    }
+
+    /** @return array<int,string> */
+    public function get_col($query)
+    {
+        if (!preg_match("/^SELECT option_name FROM wp_options WHERE option_name LIKE '(.+)%' ORDER BY option_id$/", $query, $match)) {
+            throw new LogicException('not a query the stub knows: ' . $query);
+        }
+        $start = stripslashes($match[1]);
+        return array_values(array_filter(array_map('strval', array_keys(WpStub::$options)), static function (string $name) use ($start): bool {
+            return strpos($name, $start) === 0;
+        }));
+    }
+}
+$GLOBALS['wpdb'] = new WpStubDb();
+
+/**
+ * As core: `pre_update_option_{$name}` sees the value and the old one; an unchanged value
+ * writes nothing; a change fires `update_option_{$name}`.
+ */
 function update_option($name, $value, $autoload = null)
 {
     WpStub::$optionWrites[] = $name;
     $value = apply_filters('sanitize_option_' . $name, $value, $name, $value);
+    $value = apply_filters('pre_update_option_' . $name, $value, get_option($name), $name);
     if (!array_key_exists($name, WpStub::$options)) {
         WpStub::$autoload[$name] = $autoload === null ? true : (bool)$autoload;
         WpStub::$options[$name] = $value;
@@ -593,13 +658,13 @@ function wp_update_comment($commentarr, $wpError = false)
 }
 
 /** Core's `wp_transition_comment_status`, as far as `transition_comment_status` goes. */
-function wpstub_transition_comment_status(string $new, string $old, int $id): void
+function wpstub_transition_comment_status(string $new, string $old, int $id, ?object $comment = null): void
 {
     $names = ['0' => 'unapproved', '1' => 'approved'];
     $new = $names[$new] ?? $new;
     $old = $names[$old] ?? $old;
     if ($new !== $old) {
-        do_action('transition_comment_status', $new, $old, get_comment($id));
+        do_action('transition_comment_status', $new, $old, $comment ?? get_comment($id));
     }
 }
 
@@ -632,6 +697,36 @@ function wp_new_comment_notify_moderator($id)
         WpStub::$emails[] = ['moderator', (int)$id];
         WpStub::$moderationRecipients[] = [(int)$id, array_values($emails)];
         WpStub::$moderationTexts[] = [(int)$id, (string)$text];
+    }
+    return true;
+}
+
+/** As core, with the trash on: a comment not in trash or spam goes to the trash unless forced. */
+function wp_delete_comment($id, $force = false)
+{
+    $id = (int)$id;
+    $comment = get_comment($id);
+    if ($comment === null) {
+        return false;
+    }
+    if (!$force && !in_array($comment->comment_approved, ['trash', 'spam'], true)) {
+        return wp_set_comment_status($id, 'trash');
+    }
+    do_action('delete_comment', (string)$id, $comment);
+    unset(WpStub::$meta[$id], WpStub::$comments[$id]);
+    do_action('deleted_comment', (string)$id, $comment);
+    wpstub_transition_comment_status('delete', $comment->comment_approved, $id, $comment);
+    return true;
+}
+
+/** As core, for a post deleted for good: its comments are deleted one by one, then the post. */
+function wp_delete_post($postId, $force = false)
+{
+    do_action('before_delete_post', (int)$postId, (object)['ID' => (int)$postId]);
+    foreach (WpStub::$comments as $id => $row) {
+        if ((int)$row['comment_post_ID'] === (int)$postId) {
+            wp_delete_comment($id, true);
+        }
     }
     return true;
 }
@@ -677,6 +772,17 @@ function current_user_can($capability, ...$args)
     return user_can(WpStub::$currentUser, $capability);
 }
 
+function get_current_user_id()
+{
+    return WpStub::$currentUser;
+}
+
+function wp_mail($to, $subject, $message, $headers = '', $attachments = [])
+{
+    WpStub::$mails[] = [(string)$to, (string)$subject, (string)$message];
+    return true;
+}
+
 // --- HTTP ----------------------------------------------------------------------------
 
 /** As `WP_Http::request`: `pre_http_request` may answer (or throw) before anything is sent. */
@@ -710,7 +816,7 @@ function wp_remote_post($url, $args = [])
         if ($body === false || $status === 0) {
             return new WP_Error('http_request_failed', 'no answer');
         }
-        return ['response' => ['code' => $status], 'body' => (string)$body];
+        return apply_filters('http_response', ['response' => ['code' => $status], 'body' => (string)$body], $args, $url);
     }
     if (WpStub::$responses === []) {
         return WpStub::accepted($args);
@@ -776,6 +882,11 @@ function wp_next_scheduled($hook, $args = [])
         }
     }
     return false;
+}
+
+function wp_doing_cron()
+{
+    return WpStub::$doingCron;
 }
 
 function wp_unschedule_hook($hook, $wpError = false)
@@ -962,6 +1073,47 @@ function do_settings_sections($page)
 function submit_button($text = '', $type = 'primary', $name = 'submit', $wrap = true, $other = '')
 {
     echo '<input type="submit" />';
+}
+
+function admin_url($path = '')
+{
+    return 'https://forum.example/wp-admin/' . ltrim($path, '/');
+}
+
+function esc_url($url)
+{
+    return str_replace(['&', "'"], ['&#038;', '&#039;'], (string)$url);
+}
+
+function wp_nonce_url($url, $action = -1, $name = '_wpnonce')
+{
+    return $url . '&' . $name . '=' . wpstub_nonce($action);
+}
+
+/** A stand-in nonce: bound to its action and the current user. */
+function wpstub_nonce($action): string
+{
+    return substr(md5($action . '|' . WpStub::$currentUser), 0, 10);
+}
+
+/** As core, which dies on a bad nonce: here an exception a test can expect. */
+function check_admin_referer($action = -1, $name = '_wpnonce')
+{
+    if (($_REQUEST[$name] ?? '') !== wpstub_nonce($action)) {
+        throw new RuntimeException('check_admin_referer');
+    }
+    return 1;
+}
+
+function wp_die($message = '', $title = '', $args = [])
+{
+    throw new RuntimeException('wp_die');
+}
+
+/** As core: the `wp_redirect` filter sees the location first (a test throws there). */
+function wp_safe_redirect($location, $status = 302, $by = 'WordPress')
+{
+    return (bool)apply_filters('wp_redirect', $location, $status);
 }
 
 function get_current_screen()

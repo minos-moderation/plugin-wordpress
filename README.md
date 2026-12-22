@@ -308,7 +308,10 @@ bramy wycofanie wszystkich przekazanych tekstów (przez WP-Cron, zwykle w kilka 
 ponawia je — także przy wyłączonej moderacji — aż brama je potwierdzi; strona ustawień
 pokazuje, że czeka. Gdy brama je odrzuci (np. zły klucz), administrator widzi komunikat,
 a wtyczka próbuje dalej co godzinę. Jedyny wyjątek: wycofanie, na które brama odpowiada, że nie
-zna klucza (`401`, `brak_klucza`), jest zapominane po 30 dniach, bo żaden klucz go już nie wyśle.
+zna klucza (`401`, `brak_klucza`), jest zapominane 30 dni po pierwszej takiej odpowiedzi, bo
+żaden klucz go już nie wyśle; do tego czasu administrator widzi komunikat w panelu. Zgoda
+wyłączona inaczej niż na stronie ustawień (np. przez przywrócenie kopii bazy) działa tak samo:
+wycofanie wysyła najbliższy przebieg WP-Cron.
 Tekst **jednego** komentarza moderator wycofa odnośnikiem „Minos: wycofaj tekst ze
 sprawdzania” pod komentarzem na liście komentarzy (widać go do 30 dni po ocenie, dopóki
 komentarz istnieje).
@@ -317,7 +320,9 @@ komentarz istnieje).
 Klucz wycofuje tylko teksty przekazane pod nim, a unieważniony nie wycofa niczego — teksty
 zostają wtedy u recenzentów do końca ich okresu przechowywania. Dlatego strona ustawień nie
 przyjmie nowego klucza, dopóki teksty przekazane pod obecnym nie są wycofane (chyba że brama
-sama odpowiedziała, że obecnego klucza nie zna). Klucz podmieniony poza stroną ustawień
+sama odpowiedziała na wycofanie, że obecnego klucza nie zna). Tekst, którego brama nie
+przekazała dalej, klucza nie blokuje, a taki, na który nie było odpowiedzi — blokuje, bo mógł
+dotrzeć. Klucz podmieniony poza stroną ustawień
 zostawia wycofanie czekające na poprzedni klucz; komunikat w panelu mówi, co zrobić.
 
 ## Informacja pod formularzem (RODO)
@@ -451,17 +456,44 @@ doręcza werdykt ponownie i nie przepada on po cichu.
   kasuje je wszystkie. Uwzględnij to w polityce prywatności, jeśli dezaktywujesz wtyczkę
   na dłużej. Jeśli zgoda na przekazywanie tekstów jest włączona albo jakiś tekst już
   przekazano, dezaktywacja próbuje raz (najwyżej 10 sekund) wycofać wszystkie przekazane
-  teksty; wycofanie, którego brama nie potwierdzi, czeka do ponownej aktywacji.
+  teksty; od jej początku żaden tekst już nie wychodzi. Wycofanie, którego brama nie
+  potwierdzi, czeka do ponownej aktywacji. Jeśli jakieś teksty mogły zostać u recenzentów,
+  administrator dostaje e-mail (na adres z Ustawienia → Ogólne), a dziennik wtyczki wpis
+  `wycofanie_niepotwierdzone`.
 - **Przed usunięciem** wyłącz zgodę na przekazywanie tekstów (jeśli była włączona) i poczekaj,
   aż ze strony ustawień zniknie informacja o czekającym wycofaniu. Samo usuwanie też próbuje
-  wycofać wszystko: wysyła jedno zapytanie i czeka na odpowiedź **najwyżej 10 sekund**. Nie
+  wycofać wszystko, jeśli zgoda jest włączona albo jakiś tekst przekazano: wysyła jedno
+  zapytanie i czeka na odpowiedź **najwyżej 10 sekund**. Nie
   blokuje to usunięcia — jeśli brama nie potwierdzi, nikt już wycofania nie ponowi, a przekazane
   teksty zostają u recenzentów do końca ich okresu przechowywania. Administrator dostaje wtedy
-  e-mail (na adres z Ustawienia → Ogólne) z prośbą o kontakt z operatorem usługi Minos.
+  e-mail (na adres z Ustawienia → Ogólne) z prośbą o kontakt z operatorem usługi Minos,
+  a w dzienniku błędów PHP serwera zostaje wpis (dziennik wtyczki znika razem z nią).
 - **Usunięcie** wtyczki kasuje jej ustawienia (w tym klucz i sekret), dziennik, zadania
   i wszystkie dane `_minos_*` przy komentarzach. Komentarze zostają: opublikowana wersja
   zamaskowana pozostaje zamaskowana (oryginał znika razem z danymi wtyczki), a czekające —
   w moderacji. Czekające zgłoszenia błędnych werdyktów przepadają.
+
+### Sieć witryn (multisite)
+
+Każda witryna sieci ma własne ustawienia, klucz i zgodę, a przekazane teksty wycofuje tylko
+klucz tej witryny.
+
+- **Dezaktywacja dla całej sieci** wycofuje teksty w każdej jej witrynie, a **usunięcie**
+  wtyczki — w każdej witrynie całej instalacji, zanim skasuje w nich dane. Witryny, które nie
+  mają włączonej zgody i niczego nie przekazały, nie wysyłają nic.
+- Wszystkie te zapytania razem trwają **najwyżej 30 sekund** (jedno na witrynę, każde najwyżej
+  10 sekund). Witryny, na które nie starczyło czasu albo których wycofania brama nie
+  potwierdziła, wymienia jeden e-mail do administratora sieci (najwyżej 50 adresów i ich
+  łączna liczba). Po dezaktywacji ich wycofania czekają na ponowną aktywację; po usunięciu nie
+  ponowi ich nikt — poproś operatora usługi Minos o wycofanie zgłoszeń kluczy tych witryn.
+- **W dużej sieci** albo gdy brama odpowiada wolno, 30 sekund nie wystarczy na wszystkie
+  witryny. Zanim wtedy dezaktywujesz albo usuniesz wtyczkę, wyłącz zgodę w każdej witrynie
+  i poczekaj na potwierdzenie: wycofania wysyła wtedy WP-Cron każdej z nich, bez tego limitu.
+- Samo kasowanie danych limitu nie ma i obejmuje każdą witrynę. Jeśli przy tysiącach witryn
+  serwer przerwie je z powodu czasu, usuń wtyczkę jeszcze raz (dokończy od miejsca, w którym
+  przerwano) albo użyj WP-CLI, które limitu czasu nie ma.
+- **Zanim usuniesz pojedynczą witrynę z sieci**, wyłącz w niej zgodę i poczekaj na
+  potwierdzenie: razem z witryną znika jej klucz, a wtyczka nie wycofuje wtedy niczego.
 
 ## Dla programistów
 

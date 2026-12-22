@@ -26,9 +26,12 @@ final class ContentTest extends IntegrationTestCase
         self::assertStringContainsString('&amp;', $stored, 'kses encoded the ampersand');
         $text = $this->sent[0]['elementy'][0]['tekst'] ?? null;
         self::assertIsString($text);
-        foreach (['Akapit', 'alert("x")', 'pogrubiony', '& znak', 'obcy'] as $visible) {
+        foreach (['Akapit', 'pogrubiony', '& znak', 'obcy'] as $visible) {
             self::assertStringContainsString($visible, $text, 'a reader sees it in the stored comment');
         }
+        // What kses leaves of a script depends on the release (7.2 drops its content too):
+        // it is sent exactly when the stored comment shows it.
+        self::assertSame(strpos($stored, 'alert("x")') !== false, strpos($text, 'alert("x")') !== false);
         self::assertStringNotContainsString('<', $text);
         self::assertStringNotContainsString('&amp;', $text);
     }
@@ -50,6 +53,22 @@ final class ContentTest extends IntegrationTestCase
         self::assertSame($mask, html_entity_decode($row['comment_content'], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
         self::assertSame($original, self::stored($id, Meta::ORIGINAL));
         self::assertNull(self::stored($id, Meta::ERROR));
+    }
+
+    public function testMarkupTypedAsTextStaysTextInThePublishedMask(): void
+    {
+        $this->startGateway();
+        $id = $this->post('Napisz &lt;img src=x onerror=alert(1)&gt; i 2 &gt; 1, paskudny \'żart\'.');
+        $sent = $this->sent[0]['elementy'][0]['tekst'];
+        self::assertStringContainsString('<img src=x onerror=alert(1)>', $sent);
+        $mask = str_replace('paskudny', '████████', $sent);
+
+        self::assertSame(200, $this->serveSigned(self::verdict($id, 'ocenzurowane', ['ocenzurowany' => $mask])));
+
+        $row = self::row($id);
+        self::assertSame('1', $row['comment_approved']);
+        self::assertStringNotContainsString('<', $row['comment_content'], 'no markup was published');
+        self::assertSame($mask, html_entity_decode($row['comment_content'], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
     }
 
     public function testAMaskedWriteTheDatabaseRefusesLeavesTheOriginalHeld(): void

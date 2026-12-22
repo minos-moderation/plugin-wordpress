@@ -280,14 +280,18 @@ final class Text
     }
 
     /**
-     * Plain text as HTML that shows exactly that text.
+     * Plain text as HTML that shows exactly that text, as element content (never for an
+     * attribute): `&`, `<` and `>` are escaped, so nothing in it is markup. Quotes and
+     * apostrophes stay as they are, as WordPress stores them in a visitor's comment: its
+     * content filters rewrite their numeric references (7.2 stores `&#039;` as `&#39;`,
+     * earlier releases the reverse), and a write that reads back differently is refused.
      *
      * @param string $text The text.
      * @return string Escaped HTML.
      */
     public static function asHtml(string $text): string
     {
-        return htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        return htmlspecialchars($text, ENT_NOQUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 
     /**

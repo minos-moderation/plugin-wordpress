@@ -203,8 +203,9 @@ Decisions worth knowing before changing anything:
   count and domains (`Text::links`) read the whole markup.
 - **A cut comment is never published by a verdict.** The gateway assessed only its first
   3000 characters: `bezpieczne` gets the failure mode, `ocenzurowane` is held.
-- **The masked text is plain text, and verified.** `Outcome` escapes it with
-  `htmlspecialchars` and writes it only when the comment still reads exactly as the text
+- **The masked text is plain text, and verified.** `Outcome` escapes `&`, `<`
+  and `>` (`Text::asHtml`; quotes and apostrophes stay literal, because WordPress's content
+  filters rewrite their numeric references, differently in 7.2) and writes it only when the comment still reads exactly as the text
   that was sent (`_minos_sent_chars` and `_minos_sent_hash`), the stored content is plain
   text (`Text::isPlain`: its plain text is what a reader sees, so no markup, link or
   attribute text is lost), the masked text fits the sent one (`Text::maskFits`: the same
@@ -213,7 +214,7 @@ Decisions worth knowing before changing anything:
   gateway's masked text in `_minos_masked`, shown in the "Minos" column. It counts only when
   `wp_update_comment` reports success AND a re-read finds exactly the masked HTML: wpdb
   refuses a value over the `text` column's 65,535 bytes (escaping can multiply the length
-  by six, though a fitting mask of 3000 characters stays far below) and filters may change
+  by five, though a fitting mask of 3000 characters stays far below) and filters may change
   it. On a failure the original is put back if needed,
   `_minos_original` goes once the content is the original again, the comment stays held
   and `zapis_zamaskowanej_nieudany` is recorded (meta and log).

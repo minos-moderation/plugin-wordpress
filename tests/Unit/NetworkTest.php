@@ -6,6 +6,8 @@ namespace Minos\WordPress\Tests\Unit;
 
 use Minos\WordPress\Consent;
 use Minos\WordPress\Log;
+use Minos\WordPress\Platform;
+use Minos\WordPress\Plugin;
 use Minos\WordPress\ReportSender;
 use Minos\WordPress\Settings;
 use Minos\WordPress\Uninstaller;
@@ -89,18 +91,70 @@ final class NetworkTest extends ReportTestCase
         }
     }
 
-    public function testASiteThatNeverConsentedSendsNothingAndIsNotNamed(): void
+    /**
+     * Shared rule R7 has no condition: the record of a relayed text may be lost with a restored
+     * backup. The sites that have one, or the consent, are asked first.
+     */
+    public function testASiteWithoutTheConsentOrARecordWithdrawsTooAfterTheOthers(): void
     {
-        $this->sites([1 => 1, 2 => 1]);
-        WpStub::$sites[2]['data']['options'] = ['admin_email' => 'x@example.invalid', Settings::KEY_OPTION => self::key(2),
-            Settings::OPTION => Settings::defaults()];
+        $this->sites([1 => 1, 2 => 1, 3 => 1, 4 => 1]);
+        $this->withoutRecord(1, false);
+        $this->withoutRecord(3, true);
+        self::withdrawn();
+        self::withdrawn();
+        self::withdrawn();
+        self::withdrawn();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([self::key(2), self::key(3), self::key(4), self::key(1)], self::keysOfTheWithdrawals());
+        self::assertSame(array_fill(0, 4, ['wszystkie' => true]), self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame([], WpStub::$mails);
+        self::assertSame('', $this->serverLog());
+        self::assertSame(['admin_email'], array_keys($this->optionsOf(1)));
+    }
+
+    public function testASiteWithoutARecordIsNamedWhenItsWithdrawalIsNotConfirmed(): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 1]);
+        $this->withoutRecord(1, false);
+        $this->withoutRecord(3, false);
+        unset(WpStub::$sites[3]['data']['options'][Settings::KEY_OPTION]);
+        self::withdrawn();
         WpStub::networkFailure();
 
         Uninstaller::run($this->plugin->wp);
 
-        self::assertSame([self::key(1)], self::keysOfTheWithdrawals());
+        self::assertSame([self::key(2), self::key(1)], self::keysOfTheWithdrawals());
+        self::assertCount(1, WpStub::$mails);
+        self::assertStringContainsString('https://site1.example/', WpStub::$mails[0][2]);
         self::assertStringNotContainsString('https://site2.example/', WpStub::$mails[0][2]);
-        self::assertSame(['admin_email'], array_keys($this->optionsOf(2)));
+        self::assertStringNotContainsString('https://site3.example/', WpStub::$mails[0][2], 'without a key nothing can be withdrawn');
+        self::assertStringContainsString('sites: 1', $this->serverLog());
+    }
+
+    /** The sites without a record get only the time the others leave, and one total holds for all. */
+    public function testTheSitesWithARecordGetTheTimeFirst(): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 1, 4 => 1, 5 => 1]);
+        $this->withoutRecord(1, false);
+        $this->withoutRecord(2, false);
+        $began = $this->now;
+        add_filter('pre_http_request', function ($answer, $args) {
+            $this->now += min(9, $args['timeout']);
+            WpStub::networkFailure();
+            return $answer;
+        }, 10, 2);
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([self::key(3), self::key(4), self::key(5), self::key(1)], self::keysOfTheWithdrawals());
+        self::assertSame(3, end(WpStub::$requests)['args']['timeout']);
+        self::assertSame(Consent::TOTAL_S, $this->now - $began);
+        foreach ([1, 2, 3, 4, 5] as $site) {
+            self::assertStringContainsString("https://site{$site}.example/", WpStub::$mails[0][2]);
+            self::assertSame(['admin_email'], array_keys($this->optionsOf($site)), "site {$site}");
+        }
     }
 
     /**
@@ -152,6 +206,30 @@ final class NetworkTest extends ReportTestCase
         Uninstaller::run($this->plugin->wp);
 
         self::assertSame([1 => true, 2 => true, 3 => true], $leaving);
+    }
+
+    /** The list of the sites breaks off: those read are still asked, and the rest is told once. */
+    public function testSitesThatCannotBeReadAreToldOnceAndStopNoOther(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        $this->withoutRecord(1, false);
+        self::withdrawn();
+        self::withdrawn();
+        $wp = new class (WpStub::$clock) extends Platform {
+            public function eachSite(string $scope, callable $step): void
+            {
+                parent::eachSite($scope, $step);
+                throw new \RuntimeException('sekret w wyjątku');
+            }
+        };
+
+        (new Plugin($wp))->consent->beforeUninstall();
+
+        self::assertSame([self::key(2), self::key(1)], self::keysOfTheWithdrawals());
+        self::assertCount(1, WpStub::$mails);
+        self::assertSame(1, substr_count(WpStub::$mails[0][2], 'pozostałe witryny'));
+        self::assertStringNotContainsString('sekret', $this->serverLog() . WpStub::$mails[0][2]);
+        self::assertStringContainsString('sites: 1', $this->serverLog());
     }
 
     /** Shared rule F6: a site whose tables fail stops no other, and is named. */
@@ -256,6 +334,16 @@ final class NetworkTest extends ReportTestCase
         }
         WpStub::enter(1);
         WpStub::$requests = [];
+    }
+
+    /** A site of {@see sites} as a backup from before its first relayed text leaves it. */
+    private function withoutRecord(int $site, bool $consent): void
+    {
+        switch_to_blog($site);
+        WpStub::$options = ['admin_email' => 'x@example.invalid', Settings::KEY_OPTION => self::key($site),
+            Settings::OPTION => ['report_consent' => $consent] + Settings::defaults()];
+        self::assertSame([], $this->plugin->reports->relayed(), 'the scenario');
+        restore_current_blog();
     }
 
     private static function key(int $site): string

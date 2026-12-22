@@ -623,6 +623,45 @@ final class WithdrawalTest extends ReportTestCase
         self::assertStringNotContainsString(self::KEY, $this->serverLog());
     }
 
+    /**
+     * Shared rule R7 has no condition. The backup is from before the consent, and the text was
+     * relayed after it: nothing in the database tells of it any more.
+     */
+    public function testDeletingThePluginWithdrawsAlsoWithTheConsentOffAndNoRecord(): void
+    {
+        $this->configure();
+        $backup = WpStub::$options;
+        $this->relay();
+        WpStub::$options = $backup;
+        $this->runReports();
+        call_user_func(WpStub::$lifecycle['deactivate']);
+        self::assertSame([[], []], [WpStub::$requests, WpStub::$mails], 'the scenario: the plugin knows of nothing');
+        self::withdrawn();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([self::ALL], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame([[], []], [WpStub::$options, WpStub::$mails]);
+        self::assertSame('', $this->serverLog());
+    }
+
+    /**
+     * @dataProvider unconfirmed
+     */
+    public function testADeletionWithoutARecordThatIsNotConfirmedIsTold(?int $status, string $code, ?int $wait): void
+    {
+        $this->configure();
+        WpStub::$options['admin_email'] = 'admin@example.invalid';
+        $status === null ? WpStub::networkFailure() : self::refusal($status, $code, $wait);
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([self::ALL], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame(['admin@example.invalid'], array_column(WpStub::$mails, 0));
+        self::assertStringContainsString('did not confirm the withdrawal', $this->serverLog());
+        self::assertSame(['admin_email'], array_keys(WpStub::$options));
+    }
+
     public function testDeletingAPluginWithoutAKeySendsNothing(): void
     {
         WpStub::$options[Settings::OPTION] = Settings::defaults();

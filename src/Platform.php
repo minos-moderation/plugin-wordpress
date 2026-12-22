@@ -717,15 +717,15 @@ class Platform
      * multisite, once. The sites are read in pages, so a large network's list never has to fit
      * in memory at once.
      *
-     * @param string            $scope {@see THIS_SITE}, {@see NETWORK} or {@see EVERY_SITE}.
-     * @param callable():void   $step  What to do. An exception ends the walk, in the site the
-     *     caller was in.
+     * @param string             $scope {@see THIS_SITE}, {@see NETWORK} or {@see EVERY_SITE}.
+     * @param callable(int):void $step What to do, given the site's id (0 for {@see THIS_SITE}).
+     *     An exception ends the walk, in the site the caller was in.
      * @return void
      */
     public function eachSite(string $scope, callable $step): void
     {
         if ($scope === self::THIS_SITE || !$this->isMultisite()) {
-            $step();
+            $step(0);
             return;
         }
         $query = ['fields' => 'ids', 'number' => self::SITES_PAGE, 'orderby' => 'id', 'order' => 'ASC']
@@ -734,7 +734,7 @@ class Platform
             foreach ($ids as $id) {
                 switch_to_blog((int)$id);
                 try {
-                    $step();
+                    $step((int)$id);
                 } finally {
                     restore_current_blog();
                 }

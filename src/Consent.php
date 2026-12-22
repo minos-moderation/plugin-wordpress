@@ -140,14 +140,16 @@ final class Consent
     public function beforeDeactivation(string $scope = Platform::THIS_SITE): void
     {
         $this->leaveIn($scope);
-        $this->tell($this->withdrawIn($scope), $scope, __('Wtyczka Minos została dezaktywowana, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą nadal być u recenzentów. Wycofanie czeka i zostanie ponowione dopiero po ponownej aktywacji wtyczki. Aktywuj ją i poczekaj, aż z Ustawienia → Minos zniknie informacja o czekającym wycofaniu, albo poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
+        $this->tell($this->withdrawIn($scope, false), $scope, __('Wtyczka Minos została dezaktywowana, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą nadal być u recenzentów. Wycofanie czeka i zostanie ponowione dopiero po ponownej aktywacji wtyczki. Aktywuj ją i poczekaj, aż z Ustawienia → Minos zniknie informacja o czekającym wycofaniu, albo poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
     }
 
     /**
      * Before the plugin's data goes (shared rule R7): every site withdraws everything while its
-     * key is still stored, all within {@see TOTAL_S} seconds. It never stops the removal: when
-     * texts may be left at the review, the administrator is told by e-mail and in the server's
-     * error log, the two ways left once the plugin and its log are gone.
+     * key is still stored, all within {@see TOTAL_S} seconds; also a site that has the consent
+     * off and no record of a relayed text, because a restored backup may have lost the record.
+     * It never stops the removal: when the gateway did not confirm, the administrator is told by
+     * e-mail and in the server's error log, the two ways left once the plugin and its log are
+     * gone.
      *
      * First of all each site records that it is leaving, as in {@see beforeDeactivation}:
      * WordPress deletes a plugin that is still active in single sites of a network.
@@ -157,11 +159,11 @@ final class Consent
     public function beforeUninstall(): void
     {
         $this->leaveIn(Platform::EVERY_SITE);
-        $left = $this->withdrawIn(Platform::EVERY_SITE);
+        $left = $this->withdrawIn(Platform::EVERY_SITE, true);
         if ($left !== []) {
             $this->wp->serverLog(sprintf('Minos: the plugin was deleted, and the gateway did not confirm the withdrawal of the texts relayed to human review (sites: %d).', count($left)));
         }
-        $this->tell($left, Platform::EVERY_SITE, __('Wtyczka Minos została usunięta, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą pozostać u recenzentów do końca ich okresu przechowywania. Usunięta wtyczka nie ponowi wycofania: poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
+        $this->tell($left, Platform::EVERY_SITE, __('Wtyczka Minos została usunięta, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Jeśli wcześniej przekazano jakieś teksty ze zgłoszeniami błędnych werdyktów, mogą one pozostać u recenzentów do końca ich okresu przechowywania. Ta wiadomość przychodzi także wtedy, gdy zgoda była wyłączona, bo zapis o przekazanych tekstach mógł zniknąć po odtworzeniu bazy z kopii zapasowej. Usunięta wtyczka nie ponowi wycofania: poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
     }
 
     /**
@@ -191,26 +193,48 @@ final class Consent
      * comes too late, or fails, stops no other: its withdrawal is queued like any other, and it
      * is among those answered.
      *
-     * @param string $scope A scope of {@see Platform::eachSite}.
+     * @param string $scope  A scope of {@see Platform::eachSite}.
+     * @param bool   $always Also in the sites that neither have the consent on nor a record of a
+     *     relayed text ({@see mayHaveRelayed}): in the time the others leave.
      * @return array<int,string> The addresses of the sites whose texts may be left at the review.
      */
-    private function withdrawIn(string $scope): array
+    private function withdrawIn(string $scope, bool $always): array
     {
         $until = $this->wp->now() + self::TOTAL_S;
         $left = [];
-        try {
-            $this->wp->eachSite($scope, function () use ($until, &$left): void {
-                try {
-                    if ($this->withdrawNow($until)) {
-                        return;
-                    }
-                } catch (\Throwable $e) {
-                    $this->log->failure(Log::STEP_WITHDRAWAL, 0);
+        $later = [];
+        $withdraw = function () use ($until, $always, &$left): void {
+            try {
+                if ($this->withdrawNow($until, $always)) {
+                    return;
                 }
-                $left[] = $this->wp->siteUrl();
-                $this->log->record(0, null, Log::WITHDRAWAL_UNCONFIRMED);
-            });
-        } catch (\Throwable $e) {
+            } catch (\Throwable $e) {
+                $this->log->failure(Log::STEP_WITHDRAWAL, 0);
+            }
+            $left[] = $this->wp->siteUrl();
+            $this->log->record(0, null, Log::WITHDRAWAL_UNCONFIRMED);
+        };
+        $first = function (int $site) use ($withdraw, $always, &$later): void {
+            if ($always && !$this->mayHaveRelayed()) {
+                $later[$site] = true;
+                return;
+            }
+            $withdraw();
+        };
+        $second = static function (int $site) use ($withdraw, &$later): void {
+            if (isset($later[$site])) {
+                $withdraw();
+            }
+        };
+        $unread = false;
+        foreach ($always ? [$first, $second] : [$first] as $step) {
+            try {
+                $this->wp->eachSite($scope, $step);
+            } catch (\Throwable $e) {
+                $unread = true;
+            }
+        }
+        if ($unread) {
             // Which sites are left is not known, so the administrator has to hear of it.
             $left[] = __('pozostałe witryny (nie udało się ich odczytać)', 'minos-moderation');
         }
@@ -218,20 +242,38 @@ final class Consent
     }
 
     /**
+     * Whether the current site has the consent on or a record of a text that left it.
+     *
+     * @return bool The answer; true when the database did not give one.
+     */
+    private function mayHaveRelayed(): bool
+    {
+        try {
+            $this->settings->refresh();
+            return $this->settings->consent() || $this->queue->relayed() !== [];
+        } catch (\Throwable $e) {
+            return true;
+        }
+    }
+
+    /**
      * Withdraws everything in the current site and asks the gateway once.
      *
-     * @param int $until The moment the request must end by, in unix seconds.
+     * @param int  $until  The moment the request must end by, in unix seconds.
+     * @param bool $always Whenever a key is set, and only the gateway's confirmation counts;
+     *     otherwise a site that {@see mayHaveRelayed} nothing sends nothing.
      * @return bool Whether no text is left at the review.
      * @throws \RuntimeException When the withdrawal is not stored.
      */
-    private function withdrawNow(int $until): bool
+    private function withdrawNow(int $until, bool $always): bool
     {
         $this->settings->refresh();
-        if ($this->settings->consent() || $this->queue->relayed() !== []) {
+        if ($always || $this->mayHaveRelayed()) {
             $this->withdrawEverything();
         }
+        $key = $this->settings->fingerprint();
         $this->sender->sendWithdrawals($until);
-        return $this->queue->relayed() === [];
+        return $this->queue->relayed() === [] && !($always && $this->queue->isWithdrawing($key));
     }
 
     /**

@@ -65,6 +65,28 @@ final class NetworkTest extends IntegrationTestCase
         self::assertStringContainsString('sites: 1', $log);
     }
 
+    /** A site that has the consent off and no record withdraws too, after the others. */
+    public function testDeletingThePluginWithdrawsInASiteWithoutARecordAfterTheOthers(): void
+    {
+        $sites = $this->sites();
+        $settings = new Settings(new Platform());
+        (new ReportQueue(new Platform()))->settleRelayed($settings->fingerprint(), 'minos_moderation_report_1_0_1', false);
+        update_option(Settings::OPTION, ['report_consent' => false] + $settings->all());
+        self::assertSame([], (new ReportQueue(new Platform()))->relayed(), 'the scenario');
+        $this->withdrawn = [];
+        foreach (array_keys((new Platform())->storedOptions(ReportQueue::WITHDRAWAL_PREFIX)) as $name) {
+            delete_option($name);
+        }
+
+        $this->uninstall();
+
+        self::assertSame([self::key($sites[1]), self::key($sites[2]), self::key($sites[0])], array_column($this->withdrawn, 0));
+        self::assertNotContains('Minos: nie potwierdzono wycofania zgody', array_column(self::mails(), 1));
+        foreach ($sites as $site) {
+            self::assertSame([], self::optionsOf($site), "site {$site}");
+        }
+    }
+
     /**
      * WordPress deletes a plugin that is still active in single sites: a moderator decides in
      * the first site, already confirmed, and its WP-Cron runs while the second one is asked.

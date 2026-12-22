@@ -468,6 +468,18 @@ final class ReportQueue
     }
 
     /**
+     * Whether the withdrawal of everything under a key waits for the gateway's confirmation.
+     *
+     * @param string $key The key's fingerprint, or '' for no key.
+     * @return bool The answer.
+     */
+    public function isWithdrawing(string $key): bool
+    {
+        $withdrawal = $key === '' ? null : $this->row(self::withdrawalName(self::ALL, '', $key));
+        return $withdrawal !== null && ($withdrawal['open'] ?? false) === true;
+    }
+
+    /**
      * Whether an open withdrawal can never be confirmed: the gateway does not know its key.
      *
      * @param array<string,mixed> $withdrawal The withdrawal.

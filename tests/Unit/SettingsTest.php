@@ -23,7 +23,7 @@ final class SettingsTest extends PluginTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->page = new SettingsPage($this->plugin->settings, $this->plugin->log, $this->plugin->receiver, $this->plugin->stats);
+        $this->page = new SettingsPage($this->plugin->settings, $this->plugin->log, $this->plugin->receiver, $this->plugin->stats, $this->plugin->reports);
     }
 
     public function testTheDefaults(): void

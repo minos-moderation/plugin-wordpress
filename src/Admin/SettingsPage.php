@@ -7,6 +7,7 @@ namespace Minos\WordPress\Admin;
 use Minos\WordPress\Log;
 use Minos\WordPress\Meta;
 use Minos\WordPress\Receiver;
+use Minos\WordPress\ReportQueue;
 use Minos\WordPress\Settings;
 use Minos\WordPress\Stats;
 
@@ -40,18 +41,24 @@ final class SettingsPage
     /** @var Stats */
     private $stats;
 
+    /** @var ReportQueue */
+    private $reports;
+
     /**
      * @param Settings $settings The settings.
      * @param Log      $log      The administrator's log.
      * @param Receiver $receiver The webhook, for its URL.
      * @param Stats    $stats    The last seven days in numbers.
+     * @param ReportQueue $reports The reports and withdrawals that wait, and the keys texts
+     *     left under.
      */
-    public function __construct(Settings $settings, Log $log, Receiver $receiver, Stats $stats)
+    public function __construct(Settings $settings, Log $log, Receiver $receiver, Stats $stats, ReportQueue $reports)
     {
         $this->settings = $settings;
         $this->log = $log;
         $this->receiver = $receiver;
         $this->stats = $stats;
+        $this->reports = $reports;
     }
 
     /**
@@ -92,6 +99,7 @@ final class SettingsPage
 
         add_settings_section('minos_connection', __('Połączenie z bramą', 'minos-moderation'), '__return_false', self::SLUG);
         add_settings_section('minos_decisions', __('Co zrobić z komentarzem', 'minos-moderation'), '__return_false', self::SLUG);
+        add_settings_section('minos_reports', __('Zgłaszanie błędnych werdyktów', 'minos-moderation'), [$this, 'reportsIntro'], self::SLUG);
         add_settings_section('minos_notice', __('Informacja pod formularzem komentarza', 'minos-moderation'), '__return_false', self::SLUG);
 
         $fields = [
@@ -104,6 +112,7 @@ final class SettingsPage
             'timeout_min'    => ['minos_decisions', __('Czas oczekiwania na werdykt', 'minos-moderation')],
             'censored_mode'  => ['minos_decisions', __('Komentarz ocenzurowany', 'minos-moderation')],
             'blocked_mode'   => ['minos_decisions', __('Komentarz zablokowany', 'minos-moderation')],
+            'report_consent' => ['minos_reports', __('Przekazuj tekst do sprawdzenia przez człowieka', 'minos-moderation')],
             'notice_enabled' => ['minos_notice', __('Pokazuj informację', 'minos-moderation')],
             'notice_text'    => ['minos_notice', __('Treść informacji', 'minos-moderation')],
         ];
@@ -142,11 +151,24 @@ final class SettingsPage
             'blocked_mode'   => $input['blocked_mode'] ?? null,
             'notice_enabled' => !empty($input['notice_enabled']),
             'notice_text'    => sanitize_textarea_field(is_string($input['notice_text'] ?? null) ? $input['notice_text'] : ''),
+            'report_consent' => !empty($input['report_consent']),
         ]);
     }
 
     /**
-     * Sanitises the key field: empty keeps the stored key, an invalid one is refused.
+     * Prints what a report of a wrong verdict carries, above the consent.
+     *
+     * @return void
+     */
+    public function reportsIntro(): void
+    {
+        self::help(__('Gdy moderator zatwierdzi komentarz, który brama zablokowała, albo usunie ze strony komentarz, który brama przepuściła, wtyczka zgłasza to bramie jako błędny werdykt. Takie zgłoszenie zawiera: identyfikator komentarza (wp:NUMER), oznaczenie wersji werdyktu, etykietę bramy (np. „zablokowane”, „spam”), etykietę wynikającą z decyzji moderatora i profil oceny. Nie zawiera tekstu komentarza ani żadnych danych autora czy moderatora.', 'minos-moderation'));
+    }
+
+    /**
+     * Sanitises the key field: empty keeps the stored key, an invalid one is refused. So is
+     * any other key while a text that left under the stored one was not withdrawn: only the
+     * stored key can do it (shared rule R7).
      *
      * @param mixed $input The submitted value.
      * @return string The key to store.
@@ -159,6 +181,10 @@ final class SettingsPage
         }
         if (!Settings::validKey($value)) {
             add_settings_error(Settings::KEY_OPTION, 'minos_api_key', __('Klucz API ma postać wgb2b_… (litery, cyfry, „_” i „-”). Zachowano poprzedni klucz.', 'minos-moderation'));
+            return $this->settings->apiKey();
+        }
+        if ($this->reports->keyIsLocked($this->settings->fingerprint())) {
+            add_settings_error(Settings::KEY_OPTION, 'minos_api_key_relayed', __('Nie zmieniono klucza API: pod obecnym kluczem przekazano teksty komentarzy do sprawdzenia przez człowieka, a tylko ten klucz może je wycofać. Wyłącz „Przekazuj tekst do sprawdzenia przez człowieka”, zapisz ustawienia, poczekaj, aż z tej strony zniknie informacja o wycofaniu czekającym na potwierdzenie bramy (zwykle kilka minut), i dopiero wtedy zmień klucz.', 'minos-moderation'));
             return $this->settings->apiKey();
         }
         return $value;
@@ -198,10 +224,15 @@ final class SettingsPage
         switch ($name) {
             case 'enabled':
             case 'notice_enabled':
+            case 'report_consent':
                 printf('<input type="checkbox" id="%s" name="%s" value="1" %s />', esc_attr($id),
                     esc_attr($input), checked($values[$name], true, false));
                 if ($name === 'enabled') {
-                    self::help(__('Po włączeniu każdy nowy komentarz (poza komentarzami moderatorów) jest wstrzymywany do czasu otrzymania werdyktu. Bez poprawnego klucza API i sekretu webhooka komentarze nie są wysyłane, a każdy nowy komentarz od razu trafia do trybu „gdy brak werdyktu”. Po wyłączeniu wtyczka nic nie robi: nie wysyła komentarzy ani ponowień, nie przyjmuje werdyktów, a komentarze czekające na werdykt zostają w kolejce moderacji do decyzji człowieka. Ponowne włączenie wysyła je do oceny jeszcze raz, z nowym czasem oczekiwania.', 'minos-moderation'));
+                    self::help(__('Po włączeniu każdy nowy komentarz (poza komentarzami moderatorów) jest wstrzymywany do czasu otrzymania werdyktu. Bez poprawnego klucza API i sekretu webhooka komentarze nie są wysyłane, a każdy nowy komentarz od razu trafia do trybu „gdy brak werdyktu”. Po wyłączeniu wtyczka nic nie robi (poza dokończeniem wycofania zgody na przekazywanie tekstów): nie wysyła komentarzy, ponowień ani zgłoszeń, nie przyjmuje werdyktów, a komentarze czekające na werdykt zostają w kolejce moderacji do decyzji człowieka. Ponowne włączenie wysyła je do oceny jeszcze raz, z nowym czasem oczekiwania.', 'minos-moderation'));
+                } elseif ($name === 'report_consent') {
+                    self::help(__('Domyślnie wyłączone. Po włączeniu do zgłoszenia błędnego werdyktu wtyczka dołącza TEKST KOMENTARZA w takiej postaci, w jakiej został oceniony (najwyżej 3000 znaków). Tekst trafia do bramy Minos (adres powyżej), a ta przekazuje go do sprawdzenia przez człowieka po stronie usługi Minos; sama brama go nie zachowuje. Dane autora (nazwa, adres e-mail, adres IP) nie są dołączane, ale tekst może zawierać dane osobowe, które ktoś w nim wpisał.', 'minos-moderation'));
+                    self::help(__('Wyłączenie cofa zgodę: wtyczka usuwa teksty z czekających zgłoszeń i wysyła do bramy wycofanie wszystkich przekazanych tekstów, ponawiając je aż do potwierdzenia, także gdy moderacja jest wyłączona. Zrób to przed unieważnieniem klucza API: unieważniony klucz niczego nie wycofa, a przekazane teksty zostaną u recenzentów do końca ich okresu przechowywania.', 'minos-moderation'));
+                    self::help(__('Zanim włączysz, uzupełnij politykę prywatności strony. Domyślna informacja pod formularzem sama dodaje zdanie o sprawdzaniu przez człowieka; własny tekst informacji zmień samodzielnie.', 'minos-moderation'));
                 }
                 break;
             case 'gateway_url':
@@ -283,6 +314,10 @@ final class SettingsPage
         $pause = $this->log->pausedUntil();
         if ($pause !== null) {
             echo '<div class="notice notice-warning inline"><p>' . esc_html(CommentsScreen::pauseMessage($pause)) . '</p></div>';
+        }
+
+        foreach (ReportsScreen::statusMessages($this->reports, $this->log) as $message) {
+            echo '<div class="notice notice-info inline"><p>' . esc_html($message) . '</p></div>';
         }
 
         echo '<h2>' . esc_html__('Adres webhooka', 'minos-moderation') . '</h2>';
@@ -372,11 +407,12 @@ final class SettingsPage
             . '</th><th>HTTP</th><th>' . esc_html__('Kod', 'minos-moderation') . '</th><th>'
             . esc_html__('Komentarz', 'minos-moderation') . '</th></tr></thead><tbody>';
         foreach ($entries as $entry) {
-            printf('<tr><td>%s</td><td>%s</td><td><code>%s</code></td><td>#%d</td></tr>',
+            $comment = (int)($entry['comment'] ?? 0);
+            printf('<tr><td>%s</td><td>%s</td><td><code>%s</code></td><td>%s</td></tr>',
                 esc_html(wp_date('Y-m-d H:i:s', (int)($entry['time'] ?? 0))),
                 esc_html(isset($entry['http']) ? (string)$entry['http']
                     : (self::ownCode($entry['code'] ?? null) ? '—' : __('brak odpowiedzi', 'minos-moderation'))),
-                esc_html((string)($entry['code'] ?? '—')), (int)($entry['comment'] ?? 0));
+                esc_html((string)($entry['code'] ?? '—')), $comment > 0 ? '#' . $comment : '—');
         }
         echo '</tbody></table>';
     }

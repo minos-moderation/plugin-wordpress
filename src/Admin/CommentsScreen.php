@@ -264,6 +264,7 @@ final class CommentsScreen
             Log::STEP_SUBMIT  => __('wysyłka do oceny', 'minos-moderation'),
             Log::STEP_NOTIFY  => __('powiadomienie moderatora', 'minos-moderation'),
             Log::STEP_VERDICT => __('zastosowanie werdyktu', 'minos-moderation'),
+            Log::STEP_REPORT  => __('zgłoszenie błędnego werdyktu', 'minos-moderation'),
         ];
         return $labels[$step] ?? $step;
     }

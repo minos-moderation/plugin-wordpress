@@ -115,6 +115,28 @@ final class ReportDecisionTest extends ReportTestCase
         self::assertSame([], $this->waiting());
     }
 
+    /**
+     * The plugin's own status change on a comment that already has a verdict, in a moderator's
+     * request: a status another plugin puts back while the verdict is being applied.
+     */
+    public function testThePluginsOwnChangeOfACommentWithAVerdictIsNotReported(): void
+    {
+        $this->configure(['blocked_mode' => Settings::BLOCKED_SPAM]);
+        $id = $this->post('Komentarz testowy.');
+        WpStub::$currentUser = self::MODERATOR;
+        $seen = [];
+        // Before the plugin hears of the change: another plugin's hook settles the comment.
+        array_unshift(WpStub::$hooks['transition_comment_status'], [function ($new) use ($id, &$seen): void {
+            WpStub::$meta[$id][Meta::STATUS] = 'bezpieczne';
+            $seen[] = [$new, $this->plugin->outcome->writing()];
+        }, 1, 1]);
+
+        $this->deliver(self::verdict($id, 'zablokowane'));
+
+        self::assertSame([['spam', true]], $seen, 'the scenario: the plugin itself changed the status');
+        self::assertSame([], $this->waiting());
+    }
+
     /** Shared rule R5: the decision queued again changes nothing about a report on its way. */
     public function testADecisionQueuedAgainLeavesItsReportAsItIs(): void
     {

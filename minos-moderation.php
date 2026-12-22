@@ -4,7 +4,7 @@
  * Plugin Name:       Minos — moderacja komentarzy
  * Plugin URI:        https://github.com/minos-moderation/plugin-wordpress
  * Description:       Wysyła nowe komentarze do automatycznej oceny w usłudze Minos (brama Wergiliusz) i stosuje odesłany werdykt: publikuje komentarz, publikuje go z zamaskowanymi fragmentami albo zostawia do moderacji.
- * Version:           0.1.0
+ * Version:           0.1.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            INPERITIA

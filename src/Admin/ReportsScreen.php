@@ -89,7 +89,7 @@ final class ReportsScreen
                 continue;
             }
             if (ReportQueue::isHopeless($row)) {
-                $messages['hopeless'] = __('Minos: brama nie rozpoznaje klucza API, pod którym przekazano teksty komentarzy do sprawdzenia przez człowieka, więc wtyczka nie może ich wycofać. Poproś operatora usługi Minos o wycofanie zgłoszeń tego klucza.', 'minos-moderation');
+                $messages['hopeless'] = __('Minos: brama nie rozpoznaje klucza API, pod którym przekazano teksty komentarzy do sprawdzenia przez człowieka, więc wtyczka nie może ich wycofać. Poproś operatora usługi Minos o wycofanie zgłoszeń tego klucza. Klucz w Ustawienia → Minos możesz zmienić już teraz.', 'minos-moderation');
             } elseif (($row['key'] ?? '') !== $current) {
                 $messages['key'] = __('Minos: wycofanie zgody na przekazywanie tekstów czeka na klucz API, pod którym je przekazano — inny klucz ich nie wycofa. Przywróć poprzedni klucz w Ustawienia → Minos albo poproś operatora usługi Minos o wycofanie zgłoszeń tamtego klucza.', 'minos-moderation');
             } elseif (is_int($row['http'] ?? null) && $row['http'] >= 300 && $row['http'] < 500

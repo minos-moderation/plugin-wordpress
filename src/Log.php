@@ -82,9 +82,13 @@ final class Log
     public const STEP_REPORT = 'zgloszenie';
     public const STEP_WITHDRAWAL = 'wycofanie';
 
-    /** The plugin's own codes: no answer came; a withdrawal no key can send was forgotten. */
+    /**
+     * The plugin's own codes: no answer came; a withdrawal no key can send was forgotten; the
+     * plugin was deactivated and the withdrawal of texts it relayed was not confirmed.
+     */
     public const NO_ANSWER = 'brak_odpowiedzi';
     public const WITHDRAWAL_DROPPED = 'wycofanie_porzucone';
+    public const WITHDRAWAL_UNCONFIRMED = 'wycofanie_niepotwierdzone';
 
     /** The prefix of {@see failureCode}. */
     private const FAILURE_PREFIX = 'wyjatek_';

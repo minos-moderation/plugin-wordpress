@@ -184,7 +184,7 @@ final class SettingsPage
             return $this->settings->apiKey();
         }
         if ($this->reports->keyIsLocked($this->settings->fingerprint())) {
-            add_settings_error(Settings::KEY_OPTION, 'minos_api_key_relayed', __('Nie zmieniono klucza API: pod obecnym kluczem przekazano teksty komentarzy do sprawdzenia przez człowieka, a tylko ten klucz może je wycofać. Wyłącz „Przekazuj tekst do sprawdzenia przez człowieka”, zapisz ustawienia, poczekaj, aż z tej strony zniknie informacja o wycofaniu czekającym na potwierdzenie bramy (zwykle kilka minut), i dopiero wtedy zmień klucz.', 'minos-moderation'));
+            add_settings_error(Settings::KEY_OPTION, 'minos_api_key_relayed', __('Nie zmieniono klucza API: pod obecnym kluczem przekazano teksty komentarzy do sprawdzenia przez człowieka, a tylko ten klucz może je wycofać. Wyłącz „Przekazuj tekst do sprawdzenia przez człowieka”, zapisz ustawienia, poczekaj, aż z tej strony zniknie informacja o wycofaniu czekającym na potwierdzenie bramy (zwykle kilka minut), i dopiero wtedy zmień klucz. Jeśli klucz został unieważniony, poczekaj na komunikat, że brama go nie rozpoznaje: wtedy możesz go zmienić od razu.', 'minos-moderation'));
             return $this->settings->apiKey();
         }
         return $value;

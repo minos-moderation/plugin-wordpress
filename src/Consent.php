@@ -14,6 +14,16 @@ defined('ABSPATH') || exit;
  */
 final class Consent
 {
+    /**
+     * Seconds the withdrawals of a deactivation or a removal may take together, one request a
+     * site of at most {@see ReportSender::TIMEOUT_S}: on one site that one request, on a
+     * network as many as fit. The administrator is told about the sites that were not reached.
+     */
+    public const TOTAL_S = 30;
+
+    /** How many sites the e-mail names. */
+    private const SITES_NAMED = 50;
+
     /** @var Platform */
     private $wp;
 
@@ -113,49 +123,124 @@ final class Consent
 
     /**
      * Before the plugin is deactivated: WP-Cron stops with it, so the withdrawal is tried now,
-     * once. One the gateway does not confirm stays queued and goes out when the plugin is
-     * activated again, or is tried once more when it is deleted. A forum that never relayed a
-     * text and has the consent off sends nothing.
+     * once in each site. One the gateway does not confirm stays queued and goes out when the
+     * plugin is activated again, or is tried once more when it is deleted; when texts may be
+     * left at the review, that is logged and the administrator gets an e-mail, since no admin
+     * page of the plugin will say it. A forum that never relayed a text and has the consent off
+     * sends nothing. It never stops the deactivation.
      *
+     * First of all each site records that it is leaving ({@see Settings::leaving}): WordPress
+     * keeps the plugin active meanwhile, and a run that starts or goes on while the gateway is
+     * asked would send a text after its withdrawal.
+     *
+     * @param string $scope {@see Platform::THIS_SITE}, or {@see Platform::NETWORK} when it is
+     *     deactivated for the whole network.
      * @return void
      */
-    public function beforeDeactivation(): void
+    public function beforeDeactivation(string $scope = Platform::THIS_SITE): void
     {
         try {
-            if ($this->settings->consent() || $this->queue->relayed() !== []) {
-                $this->withdrawEverything();
-            }
-            $this->sender->sendWithdrawals(false);
+            $this->wp->eachSite($scope, function (): void {
+                try {
+                    $this->settings->setLeaving(true);
+                } catch (\Throwable $e) {
+                    $this->log->failure(Log::STEP_WITHDRAWAL, 0);
+                }
+            });
         } catch (\Throwable $e) {
-            // Deactivating the plugin never fails on this.
             $this->log->failure(Log::STEP_WITHDRAWAL, 0);
         }
+        $this->tell($this->withdrawIn($scope), $scope, __('Wtyczka Minos została dezaktywowana, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą nadal być u recenzentów. Wycofanie czeka i zostanie ponowione dopiero po ponownej aktywacji wtyczki. Aktywuj ją i poczekaj, aż z Ustawienia → Minos zniknie informacja o czekającym wycofaniu, albo poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
     }
 
     /**
-     * Before the plugin's data goes (shared rule R7): everything is withdrawn, in one request
-     * of at most {@see ReportSender::TIMEOUT_S} seconds, while the key is still stored. It
-     * never stops the removal: when texts may be left at the review, the administrator is
-     * told by e-mail, the one way left once the plugin is gone.
+     * Before the plugin's data goes (shared rule R7): every site withdraws everything while its
+     * key is still stored, all within {@see TOTAL_S} seconds. It never stops the removal: when
+     * texts may be left at the review, the administrator is told by e-mail and in the server's
+     * error log, the two ways left once the plugin and its log are gone.
      *
      * @return void
      */
     public function beforeUninstall(): void
     {
+        $left = $this->withdrawIn(Platform::EVERY_SITE);
+        if ($left !== []) {
+            $this->wp->serverLog(sprintf('Minos: the plugin was deleted, and the gateway did not confirm the withdrawal of the texts relayed to human review (sites: %d).', count($left)));
+        }
+        $this->tell($left, Platform::EVERY_SITE, __('Wtyczka Minos została usunięta, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą pozostać u recenzentów do końca ich okresu przechowywania. Usunięta wtyczka nie ponowi wycofania: poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
+    }
+
+    /**
+     * Withdraws everything in each site, now, within {@see TOTAL_S} seconds. A site whose turn
+     * comes too late, or fails, stops no other: its withdrawal is queued like any other, and it
+     * is among those answered.
+     *
+     * @param string $scope A scope of {@see Platform::eachSite}.
+     * @return array<int,string> The addresses of the sites whose texts may be left at the review.
+     */
+    private function withdrawIn(string $scope): array
+    {
+        $until = $this->wp->now() + self::TOTAL_S;
+        $left = [];
         try {
-            // One row under the current key, so one request, whatever else waited.
-            $this->withdrawEverything();
-            $this->sender->sendWithdrawals(true);
+            $this->wp->eachSite($scope, function () use ($until, &$left): void {
+                try {
+                    if ($this->withdrawNow($until)) {
+                        return;
+                    }
+                } catch (\Throwable $e) {
+                    $this->log->failure(Log::STEP_WITHDRAWAL, 0);
+                }
+                $left[] = $this->wp->siteUrl();
+                $this->log->record(0, null, Log::WITHDRAWAL_UNCONFIRMED);
+            });
         } catch (\Throwable $e) {
-            // The removal goes on.
+            // Which sites are left is not known, so the administrator has to hear of it.
+            $left[] = __('pozostałe witryny (nie udało się ich odczytać)', 'minos-moderation');
+        }
+        return $left;
+    }
+
+    /**
+     * Withdraws everything in the current site and asks the gateway once.
+     *
+     * @param int $until The moment the request must end by, in unix seconds.
+     * @return bool Whether no text is left at the review.
+     * @throws \RuntimeException When the withdrawal is not stored.
+     */
+    private function withdrawNow(int $until): bool
+    {
+        $this->settings->refresh();
+        if ($this->settings->consent() || $this->queue->relayed() !== []) {
+            $this->withdrawEverything();
+        }
+        $this->sender->sendWithdrawals($until);
+        return $this->queue->relayed() === [];
+    }
+
+    /**
+     * Tells the administrator, by e-mail, which sites' texts may be left at the review.
+     *
+     * @param array<int,string> $left  The sites' addresses; none: nothing to tell.
+     * @param string            $scope The scope that was gone through.
+     * @param string            $text  What happened, and what to do.
+     * @return void
+     */
+    private function tell(array $left, string $scope, string $text): void
+    {
+        if ($left === []) {
+            return;
+        }
+        $network = $scope !== Platform::THIS_SITE && $this->wp->isMultisite();
+        if ($network) {
+            $text .= "\n\n" . sprintf(__('Dotyczy witryn (%d):', 'minos-moderation'), count($left)) . "\n"
+                . implode("\n", array_slice($left, 0, self::SITES_NAMED)) . (count($left) > self::SITES_NAMED ? "\n…" : '');
         }
         try {
-            if ($this->queue->relayed() !== []) {
-                $this->wp->mailAdministrator(__('Minos: nie potwierdzono wycofania zgody', 'minos-moderation'),
-                    __('Wtyczka Minos została usunięta, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą pozostać u recenzentów do końca ich okresu przechowywania. Usunięta wtyczka nie ponowi wycofania: poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
-            }
+            $this->wp->mailAdministrator(__('Minos: nie potwierdzono wycofania zgody', 'minos-moderation'), $text, $network);
         } catch (\Throwable $e) {
-            // The removal goes on.
+            // Another plugin's mail hook: the log has it, and the deactivation or removal goes on.
+            $this->wp->serverLog('Minos: the e-mail about an unconfirmed withdrawal was not sent.');
         }
     }
 

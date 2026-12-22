@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Minos\WordPress\Tests\Unit;
 
+use Minos\WordPress\Platform;
+use Minos\WordPress\Plugin;
 use Minos\WordPress\ReportSender;
 use Minos\WordPress\Settings;
 use WpStub;
@@ -18,11 +20,102 @@ abstract class ReportTestCase extends PluginTestCase
     protected const MODERATOR = 7;
     protected const ADMINISTRATOR = 1;
 
+    /** @var string PHP's own error log during a test. */
+    private $errorLog = '';
+
+    /** @var string The setting before. */
+    private $errorLogBefore = '';
+
     protected function setUp(): void
     {
         parent::setUp();
+        $this->errorLog = (string)tempnam(sys_get_temp_dir(), 'minos-log');
+        $this->errorLogBefore = (string)ini_set('error_log', $this->errorLog);
         WpStub::$userCaps[self::MODERATOR] = ['moderate_comments'];
         WpStub::$userCaps[self::ADMINISTRATOR] = ['moderate_comments', 'manage_options'];
+    }
+
+    protected function tearDown(): void
+    {
+        ini_set('error_log', $this->errorLogBefore);
+        unlink($this->errorLog);
+        parent::tearDown();
+    }
+
+    /** What the plugin wrote to PHP's own error log. */
+    protected function serverLog(): string
+    {
+        return (string)file_get_contents($this->errorLog);
+    }
+
+    /**
+     * With the consent on, a comment whose text the gateway relayed.
+     *
+     * @return int The comment.
+     */
+    protected function relay(): int
+    {
+        $this->configure(['report_consent' => true]);
+        $id = $this->restored('Komentarz przekazany do sprawdzenia.');
+        self::counted('przekazane');
+        $this->runReports();
+        self::assertNotSame([], $this->plugin->reports->relayed(), 'the scenario: the text left the forum');
+        WpStub::$requests = [];
+        return $id;
+    }
+
+    /** The plugin in another process: the same database, nothing else in common. */
+    protected function otherProcess(): Plugin
+    {
+        return new Plugin(new Platform(WpStub::$clock));
+    }
+
+    /**
+     * Has another process do something while the gateway is asked, once: inside the next request
+     * to a route, before it is answered.
+     *
+     * @param string   $path  The route.
+     * @param callable $other What it does.
+     */
+    protected function during(string $path, callable $other): void
+    {
+        $done = false;
+        add_filter('pre_http_request', static function ($answer, $args, $url) use ($path, $other, &$done) {
+            if (!$done && substr($url, -strlen($path)) === $path) {
+                $done = true;
+                $other();
+            }
+            return $answer;
+        }, 10, 3);
+    }
+
+    /**
+     * Has another process do something right before a statement of the plugin reaches the
+     * database, once.
+     *
+     * @param string   $statement `SELECT`, `INSERT`, `UPDATE` or `DELETE` and the option.
+     * @param callable $other     What it does.
+     */
+    protected function before(string $statement, callable $other): void
+    {
+        $done = false;
+        add_filter('query', static function ($query) use ($statement, $other, &$done) {
+            if (!$done && $query === $statement) {
+                $done = true;
+                $other();
+            }
+            return $query;
+        });
+    }
+
+    /**
+     * Every text of a comment that left the forum in a report, in order.
+     *
+     * @return array<int,string>
+     */
+    protected static function textsSent(): array
+    {
+        return array_values(array_filter(array_column(self::sentTo(ReportSender::REPORT_PATH), 'tekst')));
     }
 
     /**

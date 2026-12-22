@@ -84,18 +84,83 @@ final class ReportSenderTest extends ReportTestCase
         $this->restored();
         self::counted();
         $done = false;
-        add_action('update_option_' . array_keys($this->plugin->reports->reports())[0], static function () use (&$done): void {
-            if (!$done) {
-                $done = true;
-                WpStub::$staleOptions[Settings::OPTION] = WpStub::$options[Settings::OPTION];
-                WpStub::$options[Settings::OPTION]['report_consent'] = false;
-            }
+        $name = array_keys($this->plugin->reports->reports())[0];
+        $this->before('UPDATE ' . $name, static function () use ($name, &$done): void {
+            $done = true;
+            WpStub::$staleOptions[Settings::OPTION] = WpStub::$options[Settings::OPTION];
+            WpStub::$options[Settings::OPTION]['report_consent'] = false;
         });
 
         $this->runReports();
 
         self::assertTrue($done, 'the scenario ran');
         self::assertArrayNotHasKey('tekst', self::sentTo(ReportSender::REPORT_PATH)[0]);
+    }
+
+    /** Another plugin's filter on the settings may refuse the consent, never give it. */
+    public function testAFilterMayRefuseTheConsentNeverGiveIt(): void
+    {
+        $force = static function (bool $consent): void {
+            WpStub::$hooks['option_' . Settings::OPTION] = [];
+            add_filter('option_' . Settings::OPTION, static function ($value) use ($consent) {
+                return ['report_consent' => $consent] + $value;
+            });
+        };
+        $this->configure(['report_consent' => true]);
+        self::assertTrue($this->plugin->settings->consentNow());
+        $force(false);
+        self::assertFalse($this->plugin->settings->consentNow());
+        $this->configure(['report_consent' => false]);
+        $force(true);
+        self::assertTrue($this->plugin->settings->consent(), 'the scenario');
+        self::assertFalse($this->plugin->settings->consentNow());
+    }
+
+    public function testADatabaseThatDoesNotAnswerIsNoMissingOption(): void
+    {
+        WpStub::$dbError = 'MySQL server has gone away';
+        $failed = 0;
+        foreach (['storedOption', 'storedOptions'] as $read) {
+            try {
+                $this->plugin->wp->$read(Settings::OPTION);
+            } catch (\RuntimeException $e) {
+                $failed++;
+            }
+        }
+        self::assertSame(2, $failed);
+    }
+
+    /** Its text would not count as on its way any more, and a withdrawal would not wait. */
+    public function testAReportOnItsWayIsNotForgottenForItsAge(): void
+    {
+        $this->configure();
+        $this->restored();
+        $name = array_keys($this->plugin->reports->reports())[0];
+        $this->now += Retention::DAYS * 86400 + 1;
+        WpStub::$options[$name]['started'] = $this->now;
+
+        $this->runReports();
+        self::assertCount(1, $this->waiting());
+
+        $this->now += ReportQueue::STALE_S;
+        $this->runReports();
+        self::assertSame([], $this->waiting());
+    }
+
+    /** A database that does not answer has not said that the consent is off. */
+    public function testAFailedReadIsNoWithdrawalAndSendsNothing(): void
+    {
+        $this->relay();
+        $this->restored('Następny komentarz.');
+        WpStub::$requests = [];
+        WpStub::$dbError = 'MySQL server has gone away';
+
+        $this->runReports();
+
+        WpStub::$dbError = '';
+        self::assertSame([], WpStub::$requests);
+        self::assertSame([], $this->plugin->reports->withdrawals());
+        self::assertSame(['Następny komentarz.'], array_column($this->waiting(), 'text'));
     }
 
     /**

@@ -115,6 +115,22 @@ final class ReportDecisionTest extends ReportTestCase
         self::assertSame([], $this->waiting());
     }
 
+    /** Shared rule R5: the decision queued again changes nothing about a report on its way. */
+    public function testADecisionQueuedAgainLeavesItsReportAsItIs(): void
+    {
+        $this->configure();
+        $id = $this->restored();
+        $name = array_keys($this->plugin->reports->reports())[0];
+        WpStub::$options[$name]['started'] = $this->now;
+        unset(WpStub::$meta[$id][Meta::REPORTED], WpStub::$meta[$id][Meta::MODERATOR_LABEL]);
+        WpStub::$comments[$id]['comment_approved'] = '0';
+
+        wp_set_comment_status($id, 'approve');
+
+        self::assertCount(1, $this->waiting());
+        self::assertSame($this->now, $this->waiting()[0]['started']);
+    }
+
     /**
      * @return array<string,array{0:int,1:array<int,string>,2:bool}> A user, their capabilities,
      *     and whether the request is a WP-Cron run.
@@ -290,8 +306,8 @@ final class ReportDecisionTest extends ReportTestCase
         WpStub::$currentUser = self::MODERATOR;
         wp_set_comment_status($id, 'approve');
 
-        self::assertSame(['attempts', 'category', 'code', 'comment', 'created', 'from', 'item', 'profile', 'retry_at',
-            'started', 'text', 'text_out', 'to', 'wersja'], self::sorted(array_keys($this->waiting()[0])));
+        self::assertSame(['attempts', 'category', 'claim', 'code', 'comment', 'created', 'from', 'item', 'profile', 'retry_at',
+            'rev', 'started', 'text', 'text_out', 'to', 'wersja'], self::sorted(array_keys($this->waiting()[0])));
         $stored = (string)json_encode($this->waiting(), JSON_UNESCAPED_UNICODE);
         foreach (['Kasia', 'kasia@', '192.0.2.77', '4321', self::KEY] as $private) {
             self::assertStringNotContainsString($private, $stored);

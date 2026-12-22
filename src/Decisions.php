@@ -185,7 +185,7 @@ final class Decisions
                 'to'       => $label,
                 // A comment sent before the plugin kept its profile: the one set now.
                 'profile'  => $profile !== '' ? $profile : (string)$this->settings->all()['profile'],
-                'text'     => $this->settings->consent() ? $this->assessedText($id, $comment) : '',
+                'text'     => $this->settings->consentNow() ? $this->assessedText($id, $comment) : '',
             ]);
             $this->wp->setMeta($id, Meta::REPORTED, $decision);
         }

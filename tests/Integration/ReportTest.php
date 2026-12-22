@@ -9,6 +9,7 @@ use Minos\WordPress\Consent;
 use Minos\WordPress\Log;
 use Minos\WordPress\Meta;
 use Minos\WordPress\Platform;
+use Minos\WordPress\Plugin;
 use Minos\WordPress\ReportQueue;
 use Minos\WordPress\ReportSender;
 use Minos\WordPress\Settings;
@@ -169,6 +170,88 @@ final class ReportTest extends IntegrationTestCase
         self::assertSame([], $this->review());
     }
 
+    /**
+     * What the queue rests on, in the real database: of two writers one creates a row, one
+     * changes it, and none brings back a row that is gone.
+     */
+    public function testARowIsWrittenOnlyAsItWasRead(): void
+    {
+        $wp = new Platform();
+        $name = ReportQueue::REPORT_PREFIX . '1_0_1';
+        $first = ['rev' => 'a1', 'text' => "Zażółć 'gęślą' \\ jaźń %s 😀"];
+        self::assertTrue($wp->insertOption($name, $first));
+        self::assertFalse($wp->insertOption($name, ['rev' => 'b2']), 'there is one');
+        self::assertSame($first, $wp->storedOption($name));
+        self::assertSame([$name => $first], $wp->storedOptions(ReportQueue::REPORT_PREFIX));
+
+        self::assertSame($first, get_option($name), 'WordPress has a copy of it');
+        self::assertTrue($wp->swapOption($name, $first, ['rev' => 'c3', 'text' => '']));
+        self::assertSame('', get_option($name)['text'], 'the copy went');
+        self::assertFalse($wp->swapOption($name, $first, ['rev' => 'd4']), 'read before the change');
+        self::assertFalse($wp->deleteOptionIf($name, $first));
+        self::assertSame(['rev' => 'c3', 'text' => ''], $wp->storedOption($name));
+        self::assertTrue($wp->deleteOptionIf($name, ['rev' => 'c3', 'text' => '']));
+        self::assertFalse($wp->swapOption($name, ['rev' => 'c3', 'text' => ''], ['rev' => 'e5']));
+        self::assertNull($wp->storedOption($name));
+    }
+
+    /**
+     * The next run and a deactivation inside the first run's request: one report a decision,
+     * and no text once it was withdrawn.
+     */
+    public function testWhatHappensDuringARunCounts(): void
+    {
+        $this->startGateway(['report_consent' => true]);
+        $first = $this->assessed('zablokowane', 'Pierwszy komentarz testowy.');
+        $second = $this->assessed('zablokowane', 'Drugi komentarz testowy.');
+        $third = $this->assessed('zablokowane', 'Trzeci komentarz testowy.');
+        foreach ([$first, $second] as $id) {
+            wp_set_comment_status($id, 'approve');
+        }
+        $request = 0;
+        add_filter('pre_http_request', function ($answer, $args, $url) use (&$request, $third) {
+            if (substr((string)$url, -strlen(ReportSender::REPORT_PATH)) === ReportSender::REPORT_PATH && ++$request === 1) {
+                (new Plugin(new Platform()))->reportSender->run();
+                wp_set_comment_status($third, 'approve');
+                do_action('deactivate_' . plugin_basename(dirname(__DIR__, 2) . '/minos-moderation.php'), false);
+            }
+            return $answer;
+        }, 10, 3);
+
+        do_action(ReportSender::HOOK);
+
+        $sent = array_column(array_filter($this->reported, static function (array $entry): bool {
+            return $entry[0] === ReportSender::REPORT_PATH;
+        }), 1);
+        $ids = array_column($sent, 'id');
+        sort($ids);
+        self::assertSame(['wp:' . $first, 'wp:' . $second], $ids, 'each once, and the third waits');
+        self::assertSame([], $this->review(), 'also the text that was on its way during the deactivation');
+        self::assertSame([], self::optionsLike(ReportQueue::RELAYED_PREFIX));
+        $waiting = self::optionsLike(ReportQueue::REPORT_PREFIX);
+        self::assertCount(1, $waiting);
+        self::assertStringNotContainsString('Trzeci', implode('', $waiting));
+        self::assertSame([], self::events(ReportSender::HOOK));
+    }
+
+    /** Shared rule R6: a restored backup, an import. */
+    public function testAConsentOffInTheDatabaseOnlyIsWithdrawn(): void
+    {
+        global $wpdb;
+        $this->startGateway(['report_consent' => true]);
+        $id = $this->assessed('zablokowane', 'Komentarz przekazany do sprawdzenia.');
+        wp_set_comment_status($id, 'approve');
+        do_action(ReportSender::HOOK);
+        self::assertCount(1, $this->review());
+        $wpdb->update($wpdb->options,
+            ['option_value' => serialize(['report_consent' => false] + get_option(Settings::OPTION))],
+            ['option_name' => Settings::OPTION]);
+
+        do_action(ReportSender::HOOK);
+
+        self::assertSame([], $this->review());
+    }
+
     public function testTheQueueIsNeverAutoloadedAndTheRunIsScheduled(): void
     {
         global $wpdb;
@@ -246,8 +329,13 @@ final class ReportTest extends IntegrationTestCase
         foreach ($relayed as $name => $value) {
             update_option($name, unserialize($value));
         }
+        $log = (string)tempnam(sys_get_temp_dir(), 'minos-log');
+        $before = (string)ini_set('error_log', $log);
         include dirname(__DIR__, 2) . '/uninstall.php';
+        ini_set('error_log', $before);
 
+        self::assertStringContainsString('did not confirm the withdrawal', (string)file_get_contents($log));
+        unlink($log);
         self::assertSame([], self::optionsLike('minos_moderation'));
         self::assertContains('Minos: nie potwierdzono wycofania zgody', array_column(self::mails(), 1));
     }

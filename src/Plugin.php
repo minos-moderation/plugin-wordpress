@@ -170,7 +170,11 @@ final class Plugin
             $reportSender->ensureScheduled();
         });
 
-        register_activation_hook($file, static function () use ($wp, $sweeper, $upgrade, $retention, $reportSender): void {
+        $settings = $this->settings;
+        register_activation_hook($file, static function ($networkWide = false) use ($wp, $settings, $sweeper, $upgrade, $retention, $reportSender): void {
+            $wp->eachSite($networkWide ? Platform::NETWORK : Platform::THIS_SITE, static function () use ($settings): void {
+                $settings->setLeaving(false);
+            });
             // Created non-autoloaded, so the secrets are not loaded on every request.
             $wp->addOption(Settings::KEY_OPTION, '');
             $wp->addOption(Settings::SECRET_OPTION, '');
@@ -179,13 +183,20 @@ final class Plugin
             $retention->ensureScheduled();
             $reportSender->ensureScheduled();
         });
-        register_deactivation_hook($file, static function () use ($wp, $consent): void {
-            // WP-Cron stops here, so the consent is taken back now if it can be (R7).
-            $consent->beforeDeactivation();
+        register_deactivation_hook($file, static function ($networkWide = false) use ($wp, $consent): void {
+            $scope = $networkWide ? Platform::NETWORK : Platform::THIS_SITE;
             // Comments still waiting stay held for manual moderation.
-            foreach (self::cronHooks() as $hook) {
-                $wp->unscheduleAll($hook);
-            }
+            $stopCron = static function () use ($wp): void {
+                foreach (self::cronHooks() as $hook) {
+                    $wp->unscheduleAll($hook);
+                }
+            };
+            $wp->eachSite($scope, $stopCron);
+            // WP-Cron stops here, so the consent is taken back now if it can be (R7).
+            $consent->beforeDeactivation($scope);
+            // While the gateway was asked the plugin was still active, and any visit to the
+            // site scheduled the runs again (`init`).
+            $wp->eachSite($scope, $stopCron);
         });
 
         if (is_admin()) {

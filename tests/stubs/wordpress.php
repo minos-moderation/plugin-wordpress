@@ -26,6 +26,9 @@ if (!defined('ABSPATH')) {
 if (!defined('OBJECT')) {
     define('OBJECT', 'OBJECT');
 }
+if (!defined('ARRAY_A')) {
+    define('ARRAY_A', 'ARRAY_A');
+}
 
 /**
  * The state of the stubbed WordPress.
@@ -43,6 +46,25 @@ final class WpStub
      *     changed it: `get_option` answers it until `wp_cache_delete` drops it, as core's cache.
      */
     public static $staleOptions = [];
+
+    /** @var string What `$wpdb->last_error` holds after the next reads (a database that fails). */
+    public static $dbError = '';
+
+    /**
+     * @var array<int,array{network:int,url:string,data:array<string,mixed>}> The sites of a
+     *     multisite installation by id, with what each stores while it is not the current one;
+     *     empty without multisite.
+     */
+    public static $sites = [];
+
+    /** @var int The current site's id. */
+    public static $site = 1;
+
+    /** @var array<int,int> The sites `switch_to_blog` left, for `restore_current_blog`. */
+    public static $switched = [];
+
+    /** @var array<string,mixed> The network's options (`get_site_option`). */
+    public static $networkOptions = [];
 
     /** @var bool What `wp_doing_cron()` answers. */
     public static $doingCron = false;
@@ -144,6 +166,11 @@ final class WpStub
         self::$options = [];
         self::$autoload = [];
         self::$staleOptions = [];
+        self::$dbError = '';
+        self::$sites = [];
+        self::$site = 1;
+        self::$switched = [];
+        self::$networkOptions = [];
         self::$doingCron = false;
         self::$mails = [];
         self::$comments = [];
@@ -171,6 +198,38 @@ final class WpStub
         self::$fields = [];
         self::$registeredSettings = [];
         self::$clock = 'time';
+    }
+
+    /**
+     * Makes this a multisite installation with these sites; the current state is site 1's.
+     *
+     * @param array<int,int> $networks Site id → its network's id.
+     * @return void
+     */
+    public static function network(array $networks): void
+    {
+        foreach ($networks as $id => $network) {
+            self::$sites[$id] = ['network' => $network, 'url' => "https://site{$id}.example/",
+                'data' => ['options' => [], 'autoload' => [], 'comments' => [], 'meta' => [], 'events' => []]];
+        }
+    }
+
+    /**
+     * Makes another site the current one, as `switch_to_blog` does to the tables' names.
+     *
+     * @param int $id The site.
+     * @return void
+     */
+    public static function enter(int $id): void
+    {
+        foreach (['options', 'autoload', 'comments', 'meta', 'events'] as $table) {
+            self::$sites[self::$site]['data'][$table] = self::$$table;
+        }
+        self::$site = $id;
+        self::$staleOptions = [];
+        foreach (['options', 'autoload', 'comments', 'meta', 'events'] as $table) {
+            self::$$table = self::$sites[$id]['data'][$table];
+        }
     }
 
     /**
@@ -395,7 +454,8 @@ function get_option($name, $default = false)
     if (array_key_exists($name, WpStub::$staleOptions)) {
         return WpStub::$staleOptions[$name];
     }
-    return array_key_exists($name, WpStub::$options) ? WpStub::$options[$name] : $default;
+    // As core: `option_{$name}` sees a stored value.
+    return array_key_exists($name, WpStub::$options) ? apply_filters('option_' . $name, WpStub::$options[$name]) : $default;
 }
 
 /** Core's object cache, as far as the options go: `alloptions` holds the autoloaded ones. */
@@ -411,11 +471,23 @@ function wp_cache_delete($key, $group = '')
     return true;
 }
 
-/** The one query the plugin asks `$wpdb` itself: option names by their start. */
+/**
+ * As core, as far as the plugin asks `$wpdb` itself: the options table read and written past
+ * the caches, a write answering how many rows it changed. Values are compared and stored
+ * serialized, as in the table. Every statement passes the `query` filter first, as in core: a
+ * test changes the table there, between two statements of the plugin, as another process
+ * would, or throws.
+ */
 final class WpStubDb
 {
     /** @var string */
     public $options = 'wp_options';
+
+    /** @var string */
+    public $last_error = '';
+
+    /** @var array<int,mixed> The arguments of the last {@see prepare}. */
+    private $args = [];
 
     public function esc_like($text)
     {
@@ -424,19 +496,96 @@ final class WpStubDb
 
     public function prepare($query, ...$args)
     {
-        return vsprintf(str_replace('%s', "'%s'", $query), $args);
+        $this->args = $args;
+        return $query;
     }
 
-    /** @return array<int,string> */
-    public function get_col($query)
+    /** @return string|null */
+    public function get_var($query)
     {
-        if (!preg_match("/^SELECT option_name FROM wp_options WHERE option_name LIKE '(.+)%' ORDER BY option_id$/", $query, $match)) {
+        $this->expect($query, 'SELECT option_value FROM wp_options WHERE option_name = %s LIMIT 1');
+        [$name] = $this->args;
+        $this->statement('SELECT ' . $name);
+        if ($this->last_error !== '' || !array_key_exists($name, WpStub::$options)) {
+            return null;
+        }
+        return (string)maybe_serialize(WpStub::$options[$name]);
+    }
+
+    /** @return array<int,array<string,string>> */
+    public function get_results($query, $output = OBJECT)
+    {
+        $this->expect($query, 'SELECT option_name, option_value FROM wp_options WHERE option_name LIKE %s ORDER BY option_id');
+        [$like] = $this->args;
+        $this->statement('SELECT ' . $like);
+        $start = stripslashes(substr($like, 0, -1));
+        $rows = [];
+        foreach ($this->last_error === '' ? WpStub::$options : [] as $name => $value) {
+            if (strpos((string)$name, $start) === 0) {
+                $rows[] = ['option_name' => (string)$name, 'option_value' => (string)maybe_serialize($value)];
+            }
+        }
+        return $rows;
+    }
+
+    /** @return int|false */
+    public function query($query)
+    {
+        $this->expect($query, "INSERT IGNORE INTO wp_options (option_name, option_value, autoload) VALUES (%s, %s, 'no')");
+        [$name, $value] = $this->args;
+        $this->statement('INSERT ' . $name);
+        if (array_key_exists($name, WpStub::$options)) {
+            return 0;
+        }
+        WpStub::$options[$name] = maybe_unserialize($value);
+        WpStub::$autoload[$name] = false;
+        return 1;
+    }
+
+    /** @return int|false */
+    public function update($table, $data, $where)
+    {
+        $name = $where['option_name'];
+        $this->statement('UPDATE ' . $name);
+        if (!$this->holds($where) || $data['option_value'] === (string)maybe_serialize(WpStub::$options[$name])) {
+            return 0;
+        }
+        WpStub::$options[$name] = maybe_unserialize($data['option_value']);
+        return 1;
+    }
+
+    /** @return int|false */
+    public function delete($table, $where)
+    {
+        $this->statement('DELETE ' . $where['option_name']);
+        if (!$this->holds($where)) {
+            return 0;
+        }
+        unset(WpStub::$options[$where['option_name']], WpStub::$autoload[$where['option_name']]);
+        return 1;
+    }
+
+    private function holds(array $where): bool
+    {
+        return array_key_exists($where['option_name'], WpStub::$options)
+            && (!isset($where['option_value'])
+                || (string)maybe_serialize(WpStub::$options[$where['option_name']]) === $where['option_value']);
+    }
+
+    private function expect($query, string $known): void
+    {
+        if (preg_replace('/\s+/', ' ', $query) !== $known) {
             throw new LogicException('not a query the stub knows: ' . $query);
         }
-        $start = stripslashes($match[1]);
-        return array_values(array_filter(array_map('strval', array_keys(WpStub::$options)), static function (string $name) use ($start): bool {
-            return strpos($name, $start) === 0;
-        }));
+    }
+
+    /** The hook, whose callback may run statements of its own. */
+    private function statement(string $what): void
+    {
+        $args = $this->args;
+        apply_filters('query', $what);
+        $this->args = $args;
+        $this->last_error = WpStub::$dbError;
     }
 }
 $GLOBALS['wpdb'] = new WpStubDb();
@@ -463,6 +612,62 @@ function update_option($name, $value, $autoload = null)
     WpStub::$options[$name] = $value;
     do_action('update_option_' . $name, $old, $value, $name);
     return true;
+}
+
+function maybe_serialize($data)
+{
+    return is_array($data) || is_object($data) ? serialize($data) : $data;
+}
+
+function maybe_unserialize($data)
+{
+    $value = is_string($data) ? @unserialize(trim($data)) : false;
+    return $value === false ? $data : $value;
+}
+
+function get_site_option($name, $default = false)
+{
+    return WpStub::$networkOptions[$name] ?? $default;
+}
+
+// --- Multisite -----------------------------------------------------------------------
+
+function is_multisite()
+{
+    return WpStub::$sites !== [];
+}
+
+function get_current_network_id()
+{
+    return WpStub::$sites[WpStub::$site]['network'];
+}
+
+/** The subset of `WP_Site_Query` the plugin uses: ids in order, a page, one network. */
+function get_sites($args = [])
+{
+    $ids = array_keys(array_filter(WpStub::$sites, static function (array $site) use ($args): bool {
+        return !isset($args['network_id']) || $site['network'] === $args['network_id'];
+    }));
+    sort($ids);
+    return array_slice($ids, $args['offset'] ?? 0, $args['number'] ?? 100);
+}
+
+function switch_to_blog($id)
+{
+    WpStub::$switched[] = WpStub::$site;
+    WpStub::enter((int)$id);
+    return true;
+}
+
+function restore_current_blog()
+{
+    WpStub::enter((int)array_pop(WpStub::$switched));
+    return true;
+}
+
+function home_url($path = '')
+{
+    return rtrim(WpStub::$sites[WpStub::$site]['url'] ?? 'https://forum.example', '/') . '/' . ltrim($path, '/');
 }
 
 function add_option($name, $value = '', $deprecated = '', $autoload = null)
@@ -779,6 +984,8 @@ function get_current_user_id()
 
 function wp_mail($to, $subject, $message, $headers = '', $attachments = [])
 {
+    // As core: the `wp_mail` filter first (another plugin's may throw).
+    apply_filters('wp_mail', compact('to', 'subject', 'message', 'headers', 'attachments'));
     WpStub::$mails[] = [(string)$to, (string)$subject, (string)$message];
     return true;
 }

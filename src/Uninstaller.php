@@ -7,10 +7,10 @@ namespace Minos\WordPress;
 defined('ABSPATH') || exit;
 
 /**
- * Removes everything the plugin stored, when it is deleted (`uninstall.php`), after it took
- * back the consent to hand texts to human review while the key is still there (shared rule
- * R7, {@see Consent::beforeUninstall}): one request, at most
- * {@see ReportSender::TIMEOUT_S} seconds, and the removal goes on whatever the answer.
+ * Removes everything the plugin stored, in every site of the installation, when it is deleted
+ * (`uninstall.php`), after each took back the consent to hand texts to human review while its
+ * key is still there (shared rule R7, {@see Consent::beforeUninstall}): all within
+ * {@see Consent::TOTAL_S} seconds, and the removal goes on whatever the answers.
  *
  * The comments stay as they are: a comment published in its masked form stays masked (its
  * original goes with the plugin's meta), and a comment still waiting stays held for manual
@@ -22,11 +22,13 @@ final class Uninstaller
     public const OPTIONS = [
         Settings::OPTION, Settings::KEY_OPTION, Settings::SECRET_OPTION, Log::OPTION,
         Log::CONFIG_ERROR_OPTION, Log::PAUSE_OPTION, Log::REPORTING_OPTION, Upgrade::OPTION,
+        Settings::LEAVING_OPTION,
     ];
 
     /**
-     * Withdraws the consent, then deletes the options, the comment meta and the scheduled
-     * events.
+     * Withdraws the consent in every site, and only then deletes: a removal the server cuts off
+     * for taking too long has told about the withdrawals already, and goes on where it stopped
+     * when the administrator deletes the plugin again.
      *
      * @param Platform $wp The WordPress adapter.
      * @return void
@@ -34,11 +36,29 @@ final class Uninstaller
     public static function run(Platform $wp): void
     {
         (new Plugin($wp))->consent->beforeUninstall();
+        $wp->eachSite(Platform::EVERY_SITE, static function () use ($wp): void {
+            try {
+                self::removeSite($wp);
+            } catch (\Throwable $e) {
+                // One site stops no other. The address of its site is all the log may hold.
+                $wp->serverLog('Minos: the data of ' . $wp->siteUrl() . ' was not removed.');
+            }
+        });
+    }
+
+    /**
+     * Deletes the options, the comment meta and the scheduled events of the current site.
+     *
+     * @param Platform $wp The WordPress adapter.
+     * @return void
+     */
+    private static function removeSite(Platform $wp): void
+    {
         foreach (self::OPTIONS as $option) {
             $wp->deleteOption($option);
         }
         foreach (ReportQueue::PREFIXES as $prefix) {
-            foreach ($wp->optionNames($prefix) as $option) {
+            foreach (array_keys($wp->storedOptions($prefix)) as $option) {
                 $wp->deleteOption($option);
             }
         }

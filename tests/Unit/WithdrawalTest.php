@@ -110,10 +110,9 @@ final class WithdrawalTest extends ReportTestCase
     {
         $this->configure(['report_consent' => true]);
         $name = ReportQueue::WITHDRAWAL_PREFIX . substr(hash('sha256', self::KEY), 0, 32);
-        $refuse = static function () {
+        $this->before('INSERT ' . $name, static function (): void {
             throw new \RuntimeException('the database refused');
-        };
-        add_filter('pre_update_option_' . $name, $refuse);
+        });
 
         $this->save(['report_consent' => false, 'timeout_min' => 60]);
 
@@ -201,6 +200,148 @@ final class WithdrawalTest extends ReportTestCase
         self::assertContains(Log::WITHDRAWAL_DROPPED, array_column($this->plugin->log->entries(), 'code'));
     }
 
+    /** The administrator has thirty days from the first such answer to see the notice. */
+    public function testTheThirtyDaysOfAnUnknownKeyCountFromItsFirstRefusal(): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        self::refusal(503, 'wycofanie_niedostepne');
+        $this->runReports();
+        $this->now += (Retention::DAYS + 1) * 86400;
+        self::refusal(401, 'brak_klucza');
+        $this->runReports();
+        $this->now += 300;
+        $this->runReports();
+        self::assertCount(1, $this->open(), 'refused a moment ago');
+        self::assertStringContainsString('nie rozpoznaje klucza API', $this->notices());
+
+        $this->now += Retention::DAYS * 86400;
+        $this->runReports();
+        self::assertSame([], $this->plugin->reports->withdrawals());
+    }
+
+    /**
+     * Review of #20, finding 5: a restored backup, an import, a change in the database.
+     *
+     * @return array<string,array{0:bool}> Whether the gateway answered the report.
+     */
+    public static function relayedOrMaybe(): array
+    {
+        return ['the text was relayed' => [true], 'no answer, so it may have been' => [false]];
+    }
+
+    /**
+     * @dataProvider relayedOrMaybe
+     */
+    public function testAConsentThatIsOffWithoutTheFormIsWithdrawnByTheNextRun(bool $answered): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $answered ? self::counted('przekazane') : WpStub::networkFailure();
+        $this->runReports();
+        $this->runReports();
+        self::assertSame([], $this->plugin->reports->withdrawals(), 'the consent is on: nothing to withdraw');
+        WpStub::$options[Settings::OPTION]['report_consent'] = false;
+
+        self::refusal(502, 'wycofanie_nieudane');
+        $this->runReports();
+        self::assertSame([self::ALL], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertNotContains(true, array_map('boolval', array_column($this->waiting(), 'text')));
+        $asked = $this->open()[0]['asked'];
+        $this->runReports();
+        self::assertSame($asked, $this->open()[0]['asked'], 'one that is open is not asked for again');
+
+        $this->now += 60;
+        self::withdrawn();
+        self::counted();
+        $this->runReports();
+        $this->now += 7200;
+        $this->runReports();
+        self::assertCount(2, self::sentTo(ReportSender::WITHDRAWAL_PATH), 'and a confirmed one is final');
+        self::assertSame([], $this->plugin->reports->relayed());
+    }
+
+    /**
+     * Review of plugin-mybb#21, finding 4: nothing was relayed, so the key could be replaced
+     * before its withdrawal was confirmed.
+     */
+    public function testAWithdrawalThatCoversNothingEndsWithItsKey(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->save(['report_consent' => false]);
+        self::refusal(503, 'wycofanie_niedostepne');
+        $this->runReports();
+        $this->now += 60;
+        self::refusal(503, 'wycofanie_niedostepne');
+        $this->runReports();
+        self::assertCount(1, $this->open(), 'under its own key it goes on');
+        WpStub::$options[Settings::KEY_OPTION] = $this->page()->sanitizeKey('wgb2b_inny_klucz_00000000000000000');
+
+        $this->runReports();
+
+        self::assertSame([], $this->plugin->reports->withdrawals());
+        self::assertSame('', $this->notices());
+    }
+
+    /** The consent is on again, and the key was changed past the form: texts are still there. */
+    public function testAWithdrawalThatCoversATextOutlivesItsKey(): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        $this->save(['report_consent' => true]);
+        WpStub::$options[Settings::KEY_OPTION] = 'wgb2b_inny_klucz_00000000000000000';
+
+        $this->runReports();
+
+        self::assertCount(1, $this->open());
+        self::assertSame([], WpStub::$requests);
+    }
+
+    /** Also while moderation is off, when no report goes and none would lose its text later. */
+    public function testAConsentThatIsOffWithoutTheFormDeletesTheWaitingTexts(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        WpStub::$options[Settings::OPTION] = ['report_consent' => false, 'enabled' => false] + WpStub::$options[Settings::OPTION];
+
+        $this->runReports();
+
+        self::assertSame([''], array_column($this->waiting(), 'text'));
+    }
+
+    /** Leaving, there is time for one request: the one that covers everything. */
+    public function testTheLastChanceIsOneRequest(): void
+    {
+        $this->relay();
+        $key = $this->plugin->settings->fingerprint();
+        $this->plugin->reports->withdraw(ReportQueue::ALL, '', $key);
+        $this->plugin->reports->withdraw(ReportQueue::ONE, 'wp:55', $key);
+        self::withdrawn();
+
+        $this->plugin->reportSender->sendWithdrawals($this->now + 30);
+
+        self::assertSame([self::ALL], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+    }
+
+    /** One of everything goes first, however many single ones were queued before it. */
+    public function testTheWithdrawalOfEverythingGoesBeforeTheSingleOnes(): void
+    {
+        $this->relay();
+        $key = $this->plugin->settings->fingerprint();
+        $this->plugin->reports->withdraw(ReportQueue::ALL, '', $key);
+        $everything = array_keys($this->plugin->reports->withdrawals())[0];
+        $row = WpStub::$options[$everything];
+        unset(WpStub::$options[$everything]);
+        $this->plugin->reports->withdraw(ReportQueue::ONE, 'wp:55', $key);
+        WpStub::$options[$everything] = $row;
+        self::withdrawn();
+        self::withdrawn();
+
+        $this->runReports();
+
+        self::assertSame([self::ALL, ['id' => 'wp:55']], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+    }
+
     /** Shared rule R6: the text must not arrive after its withdrawal. */
     public function testAWithdrawalWaitsForATextOnItsWay(): void
     {
@@ -240,13 +381,11 @@ final class WithdrawalTest extends ReportTestCase
             return $answer;
         }, 10, 3);
         self::counted('przekazane');
+        self::withdrawn();
 
         $this->runReports();
         self::assertTrue($confirmed, 'the scenario ran');
-        self::assertCount(1, $this->open(), 'asked for again');
-
-        self::withdrawn();
-        $this->runReports();
+        self::assertSame([], $this->open());
         self::assertSame([self::ALL], self::sentTo(ReportSender::WITHDRAWAL_PATH));
         self::assertSame([], $this->plugin->reports->relayed());
     }
@@ -260,7 +399,6 @@ final class WithdrawalTest extends ReportTestCase
         add_filter('pre_http_request', function ($answer) use (&$again) {
             if (!$again) {
                 $again = true;
-                $this->now += 5;
                 $this->save(['report_consent' => true]);
                 $this->save(['report_consent' => false]);
             }
@@ -351,6 +489,79 @@ final class WithdrawalTest extends ReportTestCase
         self::refusal(401, 'brak_klucza');
         $this->runReports();
         self::assertSame($other, $this->page()->sanitizeKey($other));
+        self::assertStringContainsString('możesz zmienić już teraz', $this->notices());
+    }
+
+    /**
+     * @return array<string,array{0:int,1:array<string,mixed>,2:bool}> An answer to a report with
+     *     a text, and whether the text may be at the review.
+     */
+    public static function whetherRelayed(): array
+    {
+        return [
+            'the key is revoked'               => [401, ['blad' => ['kod' => 'brak_klucza']], false],
+            'the gateway refused the report'   => [403, ['blad' => ['kod' => 'profil_niedozwolony']], false],
+            'the pool is spent'                => [429, ['blad' => ['kod' => 'limit_zgloszen_klucza']], false],
+            'the relay is off'                 => [200, ['zliczone' => true, 'przekazanie' => 'wylaczone'], false],
+            'the review refused the text'      => [200, ['zliczone' => true, 'przekazanie' => 'odrzucone'], false],
+            'the review has it'                => [200, ['zliczone' => true, 'przekazanie' => 'przekazane'], true],
+            'an answer that does not say'      => [200, [], true],
+            'the relay failed on the way'      => [502, ['blad' => ['kod' => 'przekazanie_nieudane']], true],
+            'a refusal that is not the gateway\'s' => [403, [], true],
+        ];
+    }
+
+    /**
+     * Review of #20, finding 4: a key that relayed nothing does not lock its own field.
+     *
+     * @dataProvider whetherRelayed
+     */
+    public function testOnlyATextThatMayBeAtTheReviewLocksTheKey(int $status, array $body, bool $relayed): void
+    {
+        $other = 'wgb2b_inny_klucz_00000000000000000';
+        $this->configure(['report_consent' => true]);
+        $id = $this->restored();
+        WpStub::answer($status, $body);
+
+        $this->runReports();
+
+        self::assertCount(1, self::textsSent(), 'the scenario: the text left the forum');
+        self::assertSame($relayed ? self::KEY : $other, $this->page()->sanitizeKey($other));
+        self::assertSame($relayed, $this->plugin->reports->relayed() !== []);
+        self::assertSame($relayed, $this->field($id, Meta::RELAYED) !== null);
+    }
+
+    /** A refusal says nothing about what left under the key before. */
+    public function testARefusedReportDoesNotReleaseAKeyThatRelayedATextBefore(): void
+    {
+        $other = 'wgb2b_inny_klucz_00000000000000000';
+        $id = $this->relay();
+        // The earlier text went as another revision, so its record names another item.
+        $before = $this->plugin->settings->fingerprint() . ' wp:' . $id . '.7';
+        WpStub::$meta[$id][Meta::RELAYED] = $before;
+        wp_set_comment_status($id, 'hold');
+        wp_set_comment_status($id, 'approve');
+        self::assertCount(1, $this->waiting(), 'the scenario: a second decision about the same comment');
+        self::refusal(401, 'brak_klucza');
+        $this->runReports();
+        self::assertSame(self::KEY, $this->page()->sanitizeKey($other));
+        self::assertSame($before, $this->field($id, Meta::RELAYED));
+    }
+
+    /** The first try got no answer, so its text may be there, whatever the second one gets. */
+    public function testARefusedRetryDoesNotUndoATryWithoutAnAnswer(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $name = array_keys($this->plugin->reports->reports())[0];
+        // One process died with its request, without a word.
+        $this->plugin->reports->markRelayed($this->plugin->settings->fingerprint(), $name);
+        $this->now += ReportQueue::STALE_S;
+        self::refusal(401, 'brak_klucza');
+
+        $this->runReports();
+
+        self::assertNotSame([], $this->plugin->reports->relayed());
     }
 
     /** The key changed outside the form: the withdrawal waits for the key it is for. */
@@ -408,6 +619,8 @@ final class WithdrawalTest extends ReportTestCase
         self::assertCount(1, WpStub::$mails);
         self::assertSame('admin@example.invalid', WpStub::$mails[0][0]);
         self::assertStringNotContainsString(self::KEY, implode(' ', WpStub::$mails[0]));
+        self::assertStringContainsString('did not confirm the withdrawal', $this->serverLog());
+        self::assertStringNotContainsString(self::KEY, $this->serverLog());
     }
 
     public function testDeletingAPluginWithoutAKeySendsNothing(): void
@@ -433,24 +646,72 @@ final class WithdrawalTest extends ReportTestCase
         self::assertSame([], $this->open());
     }
 
+    /** Shared rule R7: no admin page of the plugin is left to say it. */
+    public function testADeactivationThatIsNotConfirmedIsLoggedAndMailed(): void
+    {
+        $this->relay();
+        WpStub::$options['admin_email'] = 'admin@example.invalid';
+        WpStub::networkFailure();
+        call_user_func(WpStub::$lifecycle['deactivate']);
+
+        self::assertCount(1, WpStub::$mails);
+        self::assertSame('admin@example.invalid', WpStub::$mails[0][0]);
+        self::assertStringContainsString('dezaktywowana', WpStub::$mails[0][2]);
+        self::assertStringNotContainsString(self::KEY, implode(' ', WpStub::$mails[0]));
+        self::assertContains(Log::WITHDRAWAL_UNCONFIRMED, array_column($this->plugin->log->entries(), 'code'));
+    }
+
+    public function testADeactivationWithNothingLeftAtTheReviewTellsNobody(): void
+    {
+        $this->relay();
+        self::withdrawn();
+        call_user_func(WpStub::$lifecycle['deactivate']);
+        self::assertSame([], WpStub::$mails);
+        self::assertSame([], $this->plugin->log->entries());
+
+        // The consent is on and nothing was relayed since: no answer leaves nothing there.
+        call_user_func(WpStub::$lifecycle['activate']);
+        WpStub::networkFailure();
+        call_user_func(WpStub::$lifecycle['deactivate']);
+        self::assertCount(2, self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame([], WpStub::$mails);
+    }
+
+    /** The consent went off in the database, and no run has seen it yet. */
+    public function testADeactivationWithdrawsWhatWasRelayedAlsoWithTheConsentOff(): void
+    {
+        $this->relay();
+        WpStub::$options[Settings::OPTION]['report_consent'] = false;
+        self::withdrawn();
+
+        call_user_func(WpStub::$lifecycle['deactivate']);
+
+        self::assertSame([self::ALL], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame([], $this->plugin->reports->relayed());
+        self::assertSame([], WpStub::$mails);
+    }
+
+    /** Another plugin's mail hook throws: the plugin is deactivated all the same. */
+    public function testAnEmailThatFailsStopsNoDeactivation(): void
+    {
+        $this->relay();
+        add_filter('wp_mail', static function (): void {
+            throw new \RuntimeException('sekret w wyjątku');
+        });
+        WpStub::networkFailure();
+
+        call_user_func(WpStub::$lifecycle['deactivate']);
+
+        self::assertStringContainsString('e-mail', $this->serverLog());
+        self::assertStringNotContainsString('sekret', $this->serverLog());
+    }
+
     public function testDeactivationOfAForumThatNeverConsentedSendsNothing(): void
     {
         $this->configure();
         call_user_func(WpStub::$lifecycle['deactivate']);
         self::assertSame([], WpStub::$requests);
         self::assertSame([], $this->plugin->reports->withdrawals());
-    }
-
-    /** With the consent on, a comment whose text the gateway relayed. */
-    private function relay(): int
-    {
-        $this->configure(['report_consent' => true]);
-        $id = $this->restored('Komentarz przekazany do sprawdzenia.');
-        self::counted('przekazane');
-        $this->runReports();
-        self::assertNotSame([], $this->plugin->reports->relayed(), 'the scenario: the text left the forum');
-        WpStub::$requests = [];
-        return $id;
     }
 
     private function page(): SettingsPage

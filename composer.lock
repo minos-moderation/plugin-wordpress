@@ -4,20 +4,20 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "9115acc5c56911ab0a65cfb267b05821",
+    "content-hash": "c8955da84000fe73ab161f00a196bcd5",
     "packages": [
         {
             "name": "minos-moderation/client-php",
-            "version": "v0.2.1",
+            "version": "v0.3.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/minos-moderation/client-php.git",
-                "reference": "56d5780f602c0f6ee434ec16affc2b9ccb3f6665"
+                "reference": "37d6fad880ff90c907becba686bdd0ff31ba0752"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/minos-moderation/client-php/zipball/56d5780f602c0f6ee434ec16affc2b9ccb3f6665",
-                "reference": "56d5780f602c0f6ee434ec16affc2b9ccb3f6665",
+                "url": "https://api.github.com/repos/minos-moderation/client-php/zipball/37d6fad880ff90c907becba686bdd0ff31ba0752",
+                "reference": "37d6fad880ff90c907becba686bdd0ff31ba0752",
                 "shasum": ""
             },
             "require": {
@@ -51,10 +51,10 @@
             ],
             "description": "The PHP client of the Wergiliusz gateway's B2B API for Minos forum plugins: webhook signature verification, payload reading, and a mock gateway for development",
             "support": {
-                "source": "https://github.com/minos-moderation/client-php/tree/v0.2.1",
+                "source": "https://github.com/minos-moderation/client-php/tree/v0.3.0",
                 "issues": "https://github.com/minos-moderation/client-php/issues"
             },
-            "time": "2026-11-07T11:45:01+00:00"
+            "time": "2026-12-21T07:44:16+00:00"
         }
     ],
     "packages-dev": [

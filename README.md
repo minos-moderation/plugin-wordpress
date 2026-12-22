@@ -211,6 +211,11 @@ czasu oczekiwania (np. przy wyczerpanym dziennym limicie zapytań klucza), komen
 razu trafia do trybu „Gdy brak werdyktu” — bez 20 minut czekania; dotyczy to także
 komentarzy dodanych w czasie takiej przerwy.
 
+Odpowiedź HTTP 503 z kodem `klucz_odtwarzany`, `magazyn_kluczy_nieuzgodniony` albo
+`magazyn_niedostepny` (magazyn kluczy bramy jest chwilowo niedostępny) to też tylko przerwa,
+a nie błąd klucza: komentarz czeka, a po czasie wskazanym przez bramę wtyczka wysyła go
+ponownie z tym samym kluczem. Nie zmieniaj wtedy klucza i nie proś o nowy.
+
 **Komunikat o przerwie.** Dopóki trwa przerwa, na każdej stronie panelu (także na liście
 komentarzy i w **Ustawienia → Minos**) widać komunikat, do której godziny wtyczka nie
 wysyła komentarzy, dlaczego (wyczerpany dzienny limit zapytań klucza, przeciążenie bramy

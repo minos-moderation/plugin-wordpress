@@ -139,6 +139,40 @@ final class Consent
      */
     public function beforeDeactivation(string $scope = Platform::THIS_SITE): void
     {
+        $this->leaveIn($scope);
+        $this->tell($this->withdrawIn($scope), $scope, __('Wtyczka Minos została dezaktywowana, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą nadal być u recenzentów. Wycofanie czeka i zostanie ponowione dopiero po ponownej aktywacji wtyczki. Aktywuj ją i poczekaj, aż z Ustawienia → Minos zniknie informacja o czekającym wycofaniu, albo poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
+    }
+
+    /**
+     * Before the plugin's data goes (shared rule R7): every site withdraws everything while its
+     * key is still stored, all within {@see TOTAL_S} seconds. It never stops the removal: when
+     * texts may be left at the review, the administrator is told by e-mail and in the server's
+     * error log, the two ways left once the plugin and its log are gone.
+     *
+     * First of all each site records that it is leaving, as in {@see beforeDeactivation}:
+     * WordPress deletes a plugin that is still active in single sites of a network.
+     *
+     * @return void
+     */
+    public function beforeUninstall(): void
+    {
+        $this->leaveIn(Platform::EVERY_SITE);
+        $left = $this->withdrawIn(Platform::EVERY_SITE);
+        if ($left !== []) {
+            $this->wp->serverLog(sprintf('Minos: the plugin was deleted, and the gateway did not confirm the withdrawal of the texts relayed to human review (sites: %d).', count($left)));
+        }
+        $this->tell($left, Platform::EVERY_SITE, __('Wtyczka Minos została usunięta, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą pozostać u recenzentów do końca ich okresu przechowywania. Usunięta wtyczka nie ponowi wycofania: poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
+    }
+
+    /**
+     * Records in each site that the plugin is leaving it ({@see Settings::leaving}), before the
+     * gateway is asked for any of them. A site that fails stops no other.
+     *
+     * @param string $scope A scope of {@see Platform::eachSite}.
+     * @return void
+     */
+    private function leaveIn(string $scope): void
+    {
         try {
             $this->wp->eachSite($scope, function (): void {
                 try {
@@ -150,24 +184,6 @@ final class Consent
         } catch (\Throwable $e) {
             $this->log->failure(Log::STEP_WITHDRAWAL, 0);
         }
-        $this->tell($this->withdrawIn($scope), $scope, __('Wtyczka Minos została dezaktywowana, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą nadal być u recenzentów. Wycofanie czeka i zostanie ponowione dopiero po ponownej aktywacji wtyczki. Aktywuj ją i poczekaj, aż z Ustawienia → Minos zniknie informacja o czekającym wycofaniu, albo poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
-    }
-
-    /**
-     * Before the plugin's data goes (shared rule R7): every site withdraws everything while its
-     * key is still stored, all within {@see TOTAL_S} seconds. It never stops the removal: when
-     * texts may be left at the review, the administrator is told by e-mail and in the server's
-     * error log, the two ways left once the plugin and its log are gone.
-     *
-     * @return void
-     */
-    public function beforeUninstall(): void
-    {
-        $left = $this->withdrawIn(Platform::EVERY_SITE);
-        if ($left !== []) {
-            $this->wp->serverLog(sprintf('Minos: the plugin was deleted, and the gateway did not confirm the withdrawal of the texts relayed to human review (sites: %d).', count($left)));
-        }
-        $this->tell($left, Platform::EVERY_SITE, __('Wtyczka Minos została usunięta, ale brama nie potwierdziła wycofania zgody na przekazywanie tekstów komentarzy do sprawdzenia przez człowieka. Teksty przekazane wcześniej ze zgłoszeniami błędnych werdyktów mogą pozostać u recenzentów do końca ich okresu przechowywania. Usunięta wtyczka nie ponowi wycofania: poproś operatora usługi Minos o wycofanie wszystkich zgłoszeń Twojego klucza, zanim klucz zostanie unieważniony.', 'minos-moderation'));
     }
 
     /**

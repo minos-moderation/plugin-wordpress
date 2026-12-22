@@ -103,6 +103,57 @@ final class NetworkTest extends ReportTestCase
         self::assertSame(['admin_email'], array_keys($this->optionsOf(2)));
     }
 
+    /**
+     * WordPress deletes a plugin that is still active in single sites: while site 2's gateway is
+     * asked, a moderator in site 1, already confirmed, decides, and site 1's WP-Cron runs.
+     */
+    public function testADecisionInAnotherSiteDuringTheRemovalSendsNoText(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        $id = $this->assessed('zablokowane', 'Komentarz przywrócony podczas usuwania wtyczki.');
+        $waiting = null;
+        add_filter('pre_http_request', function ($answer, $args, $url) use ($id, &$waiting) {
+            if (WpStub::$site === 2 && $waiting === null && substr($url, -strlen(ReportSender::WITHDRAWAL_PATH)) === ReportSender::WITHDRAWAL_PATH) {
+                switch_to_blog(1);
+                wp_set_comment_status($id, 'approve');
+                $waiting = $this->otherProcess()->reports->reports();
+                $this->otherProcess()->reportSender->run();
+                restore_current_blog();
+            }
+            return $answer;
+        }, 10, 3);
+        self::withdrawn();
+        self::withdrawn();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertIsArray($waiting);
+        self::assertCount(1, $waiting, 'the scenario: the decision was one to report');
+        self::assertSame([''], array_column($waiting, 'text'));
+        self::assertSame([], self::sentTo(ReportSender::REPORT_PATH));
+        self::assertSame([self::key(1), self::key(2)], self::keysOfTheWithdrawals());
+        self::assertSame([], WpStub::$mails);
+        self::assertSame(['admin_email'], array_keys($this->optionsOf(1)));
+    }
+
+    /** The same promise as a deactivation's: every site stops before the first request. */
+    public function testEverySiteStopsItsTextsBeforeTheFirstRequestOfARemoval(): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 2]);
+        $leaving = [];
+        $this->during(ReportSender::WITHDRAWAL_PATH, function () use (&$leaving): void {
+            foreach ([1, 2, 3] as $site) {
+                switch_to_blog($site);
+                $leaving[$site] = $this->plugin->settings->leaving();
+                restore_current_blog();
+            }
+        });
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([1 => true, 2 => true, 3 => true], $leaving);
+    }
+
     /** Shared rule F6: a site whose tables fail stops no other, and is named. */
     public function testASiteThatFailsStopsNoOther(): void
     {

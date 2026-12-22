@@ -25,7 +25,7 @@ final class Settings
     /** The option with the webhook secret. */
     public const SECRET_OPTION = 'minos_moderation_webhook_secret';
 
-    /** The option with the moment the plugin began to be deactivated ({@see leaving}). */
+    /** The option with the moment the plugin began to be deactivated or deleted ({@see leaving}). */
     public const LEAVING_OPTION = 'minos_moderation_leaving';
 
     /** Seconds {@see leaving} lasts: far longer than any run that had started. */
@@ -192,7 +192,7 @@ final class Settings
      * {@see consent} as the database holds it now, past every cache, whatever this request
      * read before: a text must not leave on a consent another request has withdrawn since.
      * Another plugin's filter on the option may still refuse it, never give it. There is none
-     * while the plugin is being deactivated ({@see leaving}).
+     * while the plugin is being deactivated or deleted ({@see leaving}).
      *
      * @return bool The answer.
      * @throws \RuntimeException When the database did not answer: that is no withdrawal.
@@ -205,11 +205,12 @@ final class Settings
     }
 
     /**
-     * Whether the plugin is being deactivated, or was a moment ago: WordPress counts it as
-     * active until its deactivation hook has waited for the gateway, and a run of WP-Cron that
-     * had started goes on after that. No text may leave then, nor be stored: the withdrawal has
-     * gone, and no later run follows it. It ends by itself after {@see LEAVING_S}, so a
-     * deactivation that broke off, or a restored backup, does not stop the reports for good.
+     * Whether the plugin is being deactivated or deleted, or was a moment ago: WordPress counts
+     * it as active until its deactivation hook has waited for the gateway (and deletes it while
+     * it is active in single sites of a network), and a run of WP-Cron that had started goes on
+     * after that. No text may leave then, nor be stored: the withdrawal has gone, and no later
+     * run follows it. It ends by itself after {@see LEAVING_S}, so a deactivation that broke
+     * off, or a restored backup, does not stop the reports for good.
      *
      * @return bool The answer.
      * @throws \RuntimeException When the database did not answer.
@@ -220,7 +221,7 @@ final class Settings
     }
 
     /**
-     * Records that the deactivation begins, or that the plugin is active again.
+     * Records that the deactivation or the removal begins, or that the plugin is active again.
      *
      * @param bool $leaving Whether it begins.
      * @return void

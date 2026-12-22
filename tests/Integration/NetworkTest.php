@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Minos\WordPress\Tests\Integration;
 
 use Minos\WordPress\Platform;
+use Minos\WordPress\Plugin;
 use Minos\WordPress\ReportQueue;
 use Minos\WordPress\ReportSender;
 use Minos\WordPress\Settings;
@@ -46,13 +47,7 @@ final class NetworkTest extends IntegrationTestCase
         $sites = $this->sites();
         $this->answers[self::key($sites[1])] = 502;
 
-        if (!defined('WP_UNINSTALL_PLUGIN')) {
-            define('WP_UNINSTALL_PLUGIN', 'minos-moderation/minos-moderation.php');
-        }
-        $log = (string)tempnam(sys_get_temp_dir(), 'minos-log');
-        $before = (string)ini_set('error_log', $log);
-        include dirname(__DIR__, 2) . '/uninstall.php';
-        ini_set('error_log', $before);
+        $log = $this->uninstall();
 
         self::assertSame(array_map([self::class, 'key'], $sites), array_column($this->withdrawn, 0));
         self::assertSame(['{"wszystkie":true}'], array_values(array_unique(array_column($this->withdrawn, 1))));
@@ -67,8 +62,54 @@ final class NetworkTest extends IntegrationTestCase
         self::assertSame(get_site_option('admin_email'), $mails[0][0]);
         self::assertStringContainsString(get_home_url($sites[1], '/'), $mails[0][2]);
         self::assertStringNotContainsString(get_home_url($sites[2], '/'), $mails[0][2]);
-        self::assertStringContainsString('sites: 1', (string)file_get_contents($log));
-        unlink($log);
+        self::assertStringContainsString('sites: 1', $log);
+    }
+
+    /**
+     * WordPress deletes a plugin that is still active in single sites: a moderator decides in
+     * the first site, already confirmed, and its WP-Cron runs while the second one is asked.
+     */
+    public function testADecisionInAnotherSiteDuringTheRemovalSendsNoText(): void
+    {
+        $sites = $this->sites();
+        $reported = [];
+        add_filter('pre_http_request', static function ($answer, $args, $url) use (&$reported) {
+            if (is_array($answer)) {
+                return $answer;
+            }
+            $body = (array)json_decode((string)$args['body'], true);
+            $report = substr((string)$url, -strlen(ReportSender::REPORT_PATH)) === ReportSender::REPORT_PATH;
+            if ($report) {
+                $reported[] = $body;
+            }
+            return ['headers' => [], 'cookies' => [], 'filename' => null, 'response' => ['code' => $report ? 200 : 202, 'message' => ''],
+                'body' => (string)json_encode($report ? ['zliczone' => true, 'przekazanie' => 'przekazane']
+                    : ['przyjete' => array_column((array)($body['elementy'] ?? [$body]), 'id')])];
+        }, 20, 3);
+        wp_set_current_user(0);
+        $id = $this->post('Komentarz przywrócony podczas usuwania wtyczki.');
+        self::assertSame(200, $this->serveSigned(self::verdict($id, 'zablokowane')));
+        wp_set_current_user(self::factory()->user->create(['role' => 'administrator']));
+        $waiting = null;
+        add_filter('pre_http_request', static function ($answer) use ($sites, $id, &$waiting) {
+            if ($waiting === null && get_current_blog_id() === $sites[1]) {
+                switch_to_blog($sites[0]);
+                wp_set_comment_status($id, 'approve');
+                $waiting = (new ReportQueue(new Platform()))->reports();
+                (new Plugin(new Platform()))->reportSender->run();
+                restore_current_blog();
+            }
+            return $answer;
+        }, 5);
+
+        $this->uninstall();
+
+        self::assertIsArray($waiting);
+        self::assertCount(1, $waiting, 'the scenario: the decision was one to report');
+        self::assertSame([''], array_column($waiting, 'text'));
+        self::assertSame([], $reported);
+        self::assertSame(array_map([self::class, 'key'], $sites), array_column($this->withdrawn, 0));
+        self::assertSame([], self::optionsOf($sites[0]));
     }
 
     public function testDeactivatingForTheNetworkWithdrawsInEverySiteAndKeepsWhatIsNotConfirmed(): void
@@ -95,6 +136,25 @@ final class NetworkTest extends IntegrationTestCase
     }
 
     /**
+     * Deletes the plugin as WordPress does.
+     *
+     * @return string What PHP's error log got.
+     */
+    private function uninstall(): string
+    {
+        if (!defined('WP_UNINSTALL_PLUGIN')) {
+            define('WP_UNINSTALL_PLUGIN', 'minos-moderation/minos-moderation.php');
+        }
+        $file = (string)tempnam(sys_get_temp_dir(), 'minos-log');
+        $before = (string)ini_set('error_log', $file);
+        include dirname(__DIR__, 2) . '/uninstall.php';
+        ini_set('error_log', $before);
+        $log = (string)file_get_contents($file);
+        unlink($file);
+        return $log;
+    }
+
+    /**
      * Three sites, each with a key and a text that left under it.
      *
      * @return array<int,int> Their ids; the first is the current one.
@@ -104,7 +164,7 @@ final class NetworkTest extends IntegrationTestCase
         $sites = [get_current_blog_id(), self::factory()->blog->create(), self::factory()->blog->create()];
         foreach ($sites as $site) {
             switch_to_blog($site);
-            $this->configure(['report_consent' => true]);
+            $this->configure(['report_consent' => true, 'gateway_url' => 'https://gateway.example.invalid']);
             update_option(Settings::KEY_OPTION, self::key($site));
             (new ReportQueue(new Platform()))->markRelayed(Settings::fingerprintOf(self::key($site)), 'minos_moderation_report_1_0_1');
             wp_schedule_event(time(), 'hourly', ReportSender::HOOK);

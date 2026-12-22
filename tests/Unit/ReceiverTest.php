@@ -379,7 +379,7 @@ final class ReceiverTest extends PluginTestCase
 
     public function testElevenThousandApostrophesAreNeverPublishedInTheOriginal(): void
     {
-        // Escaped, 11,000 apostrophes are 66,000 bytes: more than wpdb stores in the column.
+        // Far over the 3000 characters the gateway assessed: no mask of it is ever written.
         $this->configure(['censored_mode' => Settings::CENSORED_PUBLISH, 'failure_mode' => Settings::FAIL_OPEN]);
         $original = str_repeat("'", 11000);
         $id = $this->post($original);
@@ -398,7 +398,7 @@ final class ReceiverTest extends PluginTestCase
         $original = 'krótki brzydki komentarz';
         $id = $this->post($original);
 
-        // Escaped, it would be more than wpdb stores; it does not fit the sent text either.
+        // Much longer than the sent text: it does not fit it.
         $this->deliver(self::verdict($id, 'ocenzurowane', ['ocenzurowany' => str_repeat("'", 11000)]));
 
         self::assertSame('0', $this->field($id, 'comment_approved'), 'never published with the original');

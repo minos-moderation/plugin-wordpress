@@ -462,8 +462,9 @@ doręcza werdykt ponownie i nie przepada on po cichu.
   `wycofanie_niepotwierdzone`.
 - **Przed usunięciem** wyłącz zgodę na przekazywanie tekstów (jeśli była włączona) i poczekaj,
   aż ze strony ustawień zniknie informacja o czekającym wycofaniu. Samo usuwanie też próbuje
-  wycofać wszystko, jeśli zgoda jest włączona albo jakiś tekst przekazano: wysyła jedno
-  zapytanie i czeka na odpowiedź **najwyżej 10 sekund**. Nie
+  wycofać wszystko — zawsze, gdy klucz jest ustawiony, także przy wyłączonej zgodzie i bez
+  zapisu o przekazanym tekście, bo zapis mógł zniknąć po odtworzeniu bazy z kopii zapasowej.
+  Wysyła jedno zapytanie i czeka na odpowiedź **najwyżej 10 sekund**. Nie
   blokuje to usunięcia — jeśli brama nie potwierdzi, nikt już wycofania nie ponowi, a przekazane
   teksty zostają u recenzentów do końca ich okresu przechowywania. Administrator dostaje wtedy
   e-mail (na adres z Ustawienia → Ogólne) z prośbą o kontakt z operatorem usługi Minos,
@@ -479,8 +480,11 @@ Każda witryna sieci ma własne ustawienia, klucz i zgodę, a przekazane teksty 
 klucz tej witryny.
 
 - **Dezaktywacja dla całej sieci** wycofuje teksty w każdej jej witrynie, a **usunięcie**
-  wtyczki — w każdej witrynie całej instalacji, zanim skasuje w nich dane. Witryny, które nie
-  mają włączonej zgody i niczego nie przekazały, nie wysyłają nic.
+  wtyczki — w każdej witrynie całej instalacji, zanim skasuje w nich dane. Zanim wyjdzie
+  pierwsze zapytanie, żadna z tych witryn nie wysyła już tekstów.
+- Witryny, które nie mają włączonej zgody ani zapisu o przekazanym tekście, przy dezaktywacji
+  nie wysyłają nic. Przy usunięciu wysyłają wycofanie także one, jeśli mają ustawiony klucz:
+  po pozostałych, w czasie, który został.
 - Wszystkie te zapytania razem trwają **najwyżej 30 sekund** (jedno na witrynę, każde najwyżej
   10 sekund). Witryny, na które nie starczyło czasu albo których wycofania brama nie
   potwierdziła, wymienia jeden e-mail do administratora sieci (najwyżej 50 adresów i ich

@@ -682,6 +682,8 @@ function current_user_can($capability, ...$args)
 /** As `WP_Http::request`: `pre_http_request` may answer (or throw) before anything is sent. */
 function wp_remote_post($url, $args = [])
 {
+    // As core's `WP_Http::request`: the arguments are filtered before anything else.
+    $args = apply_filters('http_request_args', $args, $url);
     $pre = apply_filters('pre_http_request', false, $args, $url);
     if ($pre !== false) {
         return $pre;

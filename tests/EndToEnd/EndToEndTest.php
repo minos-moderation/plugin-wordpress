@@ -200,6 +200,61 @@ final class EndToEndTest extends TestCase
     }
 
     /**
+     * @return array<string,array{0:string,1:int}> The mock's key-store `503`s and their waits.
+     */
+    public static function keyStoreRefusals(): array
+    {
+        return [
+            'the key is being restored'       => ['klucz_odtwarzany', 300],
+            'the key store is not reconciled' => ['magazyn_kluczy_nieuzgodniony', 300],
+            'the key store is unavailable'    => ['magazyn_niedostepny', 30],
+        ];
+    }
+
+    /**
+     * Shared rule F11 over HTTP: the mock refuses with a key-store `503`; the comment waits,
+     * goes again with the same key after the gateway's wait and gets its verdict.
+     *
+     * @dataProvider keyStoreRefusals
+     */
+    public function testAKeyStore503OfTheMockIsWaitedOutAndTheSameKeyIsAccepted(string $code, int $wait): void
+    {
+        $offset = 0;
+        [$mock, $state, $env] = $this->start([], static function () use (&$offset): int {
+            return time() + $offset;
+        });
+        $forced = true;
+        add_filter('http_request_args', static function (array $args) use (&$forced, $code): array {
+            if ($forced) {
+                $args['headers']['X-Minos-Mock-Error'] = $code;
+            }
+            return $args;
+        });
+        $before = time();
+        $id = WpStub::postComment(['comment_content' => 'Komentarz testowy w czasie awarii magazynu kluczy.']);
+
+        self::assertSame(503, $this->lastAnswerStatus($id));
+        self::assertSame(Meta::PENDING, WpStub::$meta[$id][Meta::STATUS]);
+        self::assertGreaterThanOrEqual($before + $wait, (int)WpStub::$meta[$id][Meta::RETRY_AT]);
+        self::assertLessThanOrEqual(time() + $wait, (int)WpStub::$meta[$id][Meta::RETRY_AT]);
+        self::assertArrayNotHasKey(Log::CONFIG_ERROR_OPTION, WpStub::$options);
+        self::assertSame(self::KEY, WpStub::$options[Settings::KEY_OPTION]);
+
+        $forced = false;
+        $offset = $wait + 1;
+        do_action(Submission::HOOK_RETRY, $id);
+
+        self::assertCount(2, WpStub::$requests);
+        self::assertSame(self::KEY, WpStub::$requests[1]['args']['headers']['X-Gateway-Key']);
+        self::assertNotSame('', WpStub::$meta[$id][Meta::SUBMITTED_AT] ?? '', 'the mock took it');
+        WpStub::save($state);
+        $this->worker($mock, $env);
+        WpStub::load($state);
+        self::assertSame(['1', 'bezpieczne'],
+            [WpStub::$comments[$id]['comment_approved'], WpStub::$meta[$id][Meta::STATUS] ?? null]);
+    }
+
+    /**
      * Starts the stand-in site and the mock gateway, and hooks the plugin into this process
      * with the mock as its gateway.
      *

@@ -555,7 +555,7 @@ final class Submission
 
     /**
      * Records what is about to be sent for a comment (the cut, the length and the hash of
-     * the text) and builds its item.
+     * the text, the profile) and builds its item.
      *
      * @param object $comment A comment {@see assessable} returned.
      * @return array{id:int,item:array<string,mixed>} The comment's id and its item.
@@ -572,7 +572,9 @@ final class Submission
         }
         $this->wp->setMeta($id, Meta::SENT_CHARS, mb_strlen($text, 'UTF-8'));
         $this->wp->setMeta($id, Meta::SENT_HASH, hash('sha256', $text));
-        return ['id' => $id, 'item' => $this->item($comment, $text)];
+        $item = $this->item($comment, $text);
+        $this->wp->setMeta($id, Meta::SENT_PROFILE, (string)$item['profil']);
+        return ['id' => $id, 'item' => $item];
     }
 
     /**
@@ -901,7 +903,7 @@ final class Submission
      * @param int $attempts The failed attempts so far, this one included.
      * @return int Seconds.
      */
-    private static function backoff(int $attempts): int
+    public static function backoff(int $attempts): int
     {
         return min(self::MAX_BACKOFF_S, self::FIRST_BACKOFF_S * 2 ** min(20, max(0, $attempts - 1)));
     }
@@ -915,7 +917,7 @@ final class Submission
      *     could be read: the pause the plugin waits (capped at a day), the one the gateway
      *     gave, and the position of the item the refusal is about.
      */
-    private static function error(string $body): array
+    public static function error(string $body): array
     {
         $decoded = json_decode($body, true);
         $error = is_array($decoded) && is_array($decoded['blad'] ?? null) ? $decoded['blad'] : [];

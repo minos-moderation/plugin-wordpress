@@ -43,6 +43,7 @@ final class UninstallTest extends PluginTestCase
         WpStub::$events[] = ['at' => $this->now, 'hook' => 'inna_wtyczka_cron', 'args' => [], 'recurrence' => null];
         self::assertNotEmpty(self::events(Sweeper::HOOK));
         self::assertNotEmpty(self::events(Submission::HOOK_RETRY));
+        WpStub::answer(200, ['wycofano' => true]);
 
         $this->uninstall();
 

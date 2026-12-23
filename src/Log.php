@@ -36,6 +36,15 @@ final class Log
     public const PAUSE_OPTION = 'minos_moderation_paused';
 
     /**
+     * The option with what the administrator is told about the reports of wrong verdicts: the
+     * last refusal and when the review last refused a text (not autoloaded).
+     */
+    public const REPORTING_OPTION = 'minos_moderation_reporting';
+
+    /** How long the administrator is told about a report the gateway refused, or a lost text. */
+    public const REPORTING_DAYS = 30;
+
+    /**
      * {@see pause} kinds: the key's daily limit, the gateway's overload, and any other
      * answer that asks to wait; each has its own message for the administrator.
      */
@@ -62,13 +71,24 @@ final class Log
     /**
      * The steps {@see failure} names: the receive timeout's failure mode, a submission (in
      * the author's request, a retry or the sweep), the moderator's e-mail from WP-Cron, a
-     * verdict the webhook applies, and the removal of a settled comment's data after 30 days.
+     * verdict the webhook applies, the removal of a settled comment's data after 30 days, a
+     * report of a wrong verdict, and a withdrawal of the consent.
      */
     public const STEP_TIMEOUT = 'czas_oczekiwania';
     public const STEP_SUBMIT = 'wysylka';
     public const STEP_NOTIFY = 'powiadomienie';
     public const STEP_VERDICT = 'werdykt';
     public const STEP_RETENTION = 'usuwanie_danych';
+    public const STEP_REPORT = 'zgloszenie';
+    public const STEP_WITHDRAWAL = 'wycofanie';
+
+    /**
+     * The plugin's own codes: no answer came; a withdrawal no key can send was forgotten; the
+     * plugin was deactivated and the withdrawal of texts it relayed was not confirmed.
+     */
+    public const NO_ANSWER = 'brak_odpowiedzi';
+    public const WITHDRAWAL_DROPPED = 'wycofanie_porzucone';
+    public const WITHDRAWAL_UNCONFIRMED = 'wycofanie_niepotwierdzone';
 
     /** The prefix of {@see failureCode}. */
     private const FAILURE_PREFIX = 'wyjatek_';
@@ -162,6 +182,91 @@ final class Log
                 $this->wp->deleteOption($option);
             }
         }
+    }
+
+    /**
+     * Records that the gateway refused a report for good (shared rule R4), for the admin
+     * notice, until it takes one.
+     *
+     * @param int|null $http The HTTP status.
+     * @param string   $code The refusal's code.
+     * @return void
+     */
+    public function reportError(?int $http, string $code): void
+    {
+        $this->saveReporting(['error' => ['time' => $this->wp->now(), 'http' => $http, 'code' => self::safeCode($code)]]);
+    }
+
+    /**
+     * Forgets the refusal: the gateway took a report.
+     *
+     * @return void
+     */
+    public function clearReportError(): void
+    {
+        if ($this->lastReportError() !== null) {
+            $this->saveReporting(['error' => null]);
+        }
+    }
+
+    /**
+     * Records that the review refused a consented text for good: it is lost, and is not sent
+     * again (shared rule R4).
+     *
+     * @return void
+     */
+    public function textLost(): void
+    {
+        $this->saveReporting(['text_lost' => $this->wp->now()]);
+    }
+
+    /**
+     * The last report the gateway refused, while it is worth telling.
+     *
+     * @return array{time:int,http:int|null,code:string|null}|null The refusal, or null.
+     */
+    public function lastReportError(): ?array
+    {
+        $error = $this->reporting()['error'] ?? null;
+        return is_array($error) && $this->isRecent((int)($error['time'] ?? 0)) ? $error : null;
+    }
+
+    /**
+     * When the review last refused a consented text, while it is worth telling.
+     *
+     * @return int|null Unix seconds, or null.
+     */
+    public function lastTextLost(): ?int
+    {
+        $at = (int)($this->reporting()['text_lost'] ?? 0);
+        return $this->isRecent($at) ? $at : null;
+    }
+
+    /**
+     * @return array<string,mixed> What {@see REPORTING_OPTION} holds.
+     */
+    private function reporting(): array
+    {
+        $stored = $this->wp->option(self::REPORTING_OPTION, []);
+        return is_array($stored) ? $stored : [];
+    }
+
+    /**
+     * @param array<string,mixed> $change The fields to change.
+     * @return void
+     */
+    private function saveReporting(array $change): void
+    {
+        $this->wp->saveOption(self::REPORTING_OPTION, $change + $this->reporting(), false);
+    }
+
+    /**
+     * @param int $time Unix seconds.
+     * @return bool Whether that is at most {@see REPORTING_DAYS} ago.
+     */
+    private function isRecent(int $time): bool
+    {
+        return $time > $this->wp->now() - self::REPORTING_DAYS * 86400;
     }
 
     /**

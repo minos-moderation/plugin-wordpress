@@ -23,7 +23,7 @@ final class SettingsTest extends PluginTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->page = new SettingsPage($this->plugin->settings, $this->plugin->log, $this->plugin->receiver, $this->plugin->stats);
+        $this->page = new SettingsPage($this->plugin->settings, $this->plugin->log, $this->plugin->receiver, $this->plugin->stats, $this->plugin->reports);
     }
 
     public function testTheDefaults(): void
@@ -105,6 +105,7 @@ final class SettingsTest extends PluginTestCase
             'failure_mode' => Settings::FAIL_OPEN, 'timeout_min' => Settings::MIN_TIMEOUT_MIN,
             'censored_mode' => Settings::HOLD, 'blocked_mode' => Settings::BLOCKED_SPAM,
             'notice_enabled' => false, 'notice_text' => 'Własna informacja',
+            'report_consent' => false,
         ], $saved);
         self::assertSame([], WpStub::$settingsErrors);
     }

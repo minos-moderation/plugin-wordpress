@@ -8,9 +8,12 @@ use Minos\WordPress\Log;
 use Minos\WordPress\Meta;
 use Minos\WordPress\Platform;
 use Minos\WordPress\Plugin;
+use Minos\WordPress\ReportQueue;
+use Minos\WordPress\ReportSender;
 use Minos\WordPress\Settings;
 use Minos\WordPress\Submission;
 use Minos\WordPress\Sweeper;
+use Minos\WordPress\Uninstaller;
 use PHPUnit\Framework\TestCase;
 use WpStub;
 
@@ -34,6 +37,12 @@ final class EndToEndTest extends TestCase
 
     /** @var string */
     private $dir;
+
+    /** @var string|null The refusal the mock is asked for (`X-Minos-Mock-Error`). */
+    private $force;
+
+    /** @var array<string,mixed> The mock's last answer to a report or a withdrawal. */
+    private $lastBody = [];
 
     protected function setUp(): void
     {
@@ -252,6 +261,180 @@ final class EndToEndTest extends TestCase
         WpStub::load($state);
         self::assertSame(['1', 'bezpieczne'],
             [WpStub::$comments[$id]['comment_approved'], WpStub::$meta[$id][Meta::STATUS] ?? null]);
+    }
+
+    /**
+     * Shared rules R1-R3 and R6 over HTTP: without the consent the mock counts the report and
+     * gets no text; with it the review holds the assessed text; the consent switched off
+     * empties the review.
+     */
+    public function testTheTextReachesTheReviewOnlyWithTheConsentAndLeavesItWithTheConsent(): void
+    {
+        [$mock, $state, $env] = $this->start([]);
+        $ids = $this->blockedComments(2, $mock, $env, $state);
+
+        wp_set_comment_status($ids[0], 'approve');
+        do_action(ReportSender::HOOK);
+        self::assertSame(['zliczone' => true, 'przekazanie' => 'bez_tresci'], $this->lastBody);
+        self::assertSame([], $this->review());
+
+        $this->consent(true);
+        wp_set_comment_status($ids[1], 'approve');
+        do_action(ReportSender::HOOK);
+        self::assertSame(['zliczone' => true, 'przekazanie' => 'przekazane'], $this->lastBody);
+        self::assertSame(['wp:' . $ids[1] => 'Komentarz testowy 1 [minos:blokuj] [minos:kategoria=spam]'], $this->review());
+        self::assertSame([], (new ReportQueue(new Platform()))->reports());
+
+        $this->consent(false);
+        do_action(ReportSender::HOOK);
+        self::assertSame(['wycofano' => true], $this->lastBody);
+        self::assertSame([], $this->review());
+        self::assertSame([], (new ReportQueue(new Platform()))->relayed());
+    }
+
+    /**
+     * @return array<string,array{0:string}> The mock's refusals of a report worth a resend.
+     */
+    public static function reportRefusals(): array
+    {
+        return ['the relay failed' => ['przekazanie_nieudane'], 'the pool is spent' => ['limit_zgloszen_klucza'],
+            'the counters failed' => ['licznik_niedostepny'], 'the key is being restored' => ['klucz_odtwarzany']];
+    }
+
+    /**
+     * Shared rule R4 over HTTP.
+     *
+     * @dataProvider reportRefusals
+     */
+    public function testAReportTheMockDidNotCountIsSentAgain(string $code): void
+    {
+        $offset = 0;
+        [$mock, $state, $env] = $this->start([], static function () use (&$offset): int {
+            return time() + $offset;
+        });
+        [$id] = $this->blockedComments(1, $mock, $env, $state);
+        $this->consent(true);
+        wp_set_comment_status($id, 'approve');
+        $this->force = $code;
+        do_action(ReportSender::HOOK);
+        self::assertSame($code, $this->lastBody['blad']['kod'] ?? null);
+        self::assertSame([], $this->review());
+
+        $this->force = null;
+        $offset = 3601;
+        do_action(ReportSender::HOOK);
+        self::assertSame(['wp:' . $id], array_keys($this->review()));
+    }
+
+    /**
+     * @return array<string,array{0:string}> The mock's refusals of a withdrawal.
+     */
+    public static function withdrawalRefusals(): array
+    {
+        return ['the review did not confirm' => ['wycofanie_nieudane'], 'the relay is not configured' => ['wycofanie_niedostepne'],
+            'the pool is spent' => ['limit_wycofan_klucza'], 'the key store is unavailable' => ['magazyn_niedostepny'],
+            'an unknown key' => ['brak_klucza']];
+    }
+
+    /**
+     * Shared rule R6 over HTTP, with moderation switched off (F3).
+     *
+     * @dataProvider withdrawalRefusals
+     */
+    public function testAWithdrawalTheMockRefusesIsKeptUntilItConfirms(string $code): void
+    {
+        $offset = 0;
+        [$mock, $state, $env] = $this->start([], static function () use (&$offset): int {
+            return time() + $offset;
+        });
+        [$id] = $this->blockedComments(1, $mock, $env, $state);
+        $this->consent(true);
+        wp_set_comment_status($id, 'approve');
+        do_action(ReportSender::HOOK);
+        self::assertCount(1, $this->review());
+        update_option(Settings::OPTION, ['enabled' => false, 'report_consent' => false] + get_option(Settings::OPTION));
+
+        $this->force = $code;
+        do_action(ReportSender::HOOK);
+        self::assertSame($code, $this->lastBody['blad']['kod'] ?? null);
+        self::assertCount(1, $this->review(), 'the consent still stands at the review');
+
+        $this->force = null;
+        $offset = 3601;
+        do_action(ReportSender::HOOK);
+        self::assertSame([], $this->review());
+    }
+
+    /** Shared rule R7 over HTTP: the review is empty before the key and the queue go. */
+    public function testDeletingThePluginEmptiesTheReview(): void
+    {
+        [$mock, $state, $env] = $this->start([]);
+        [$id] = $this->blockedComments(1, $mock, $env, $state);
+        $this->consent(true);
+        wp_set_comment_status($id, 'approve');
+        do_action(ReportSender::HOOK);
+        self::assertCount(1, $this->review());
+
+        Uninstaller::run(new Platform());
+
+        self::assertSame([], $this->review());
+        self::assertSame([], WpStub::$options);
+        self::assertSame([], WpStub::$mails);
+    }
+
+    /**
+     * Comments the mock blocked, with a moderator signed in after it. Every request after
+     * that is seen: the mock's last answer, and the refusal a test forces.
+     *
+     * @param int                  $count How many.
+     * @param string               $mock  The mock's directory.
+     * @param array<string,string> $env   The mock's variables.
+     * @param string               $state The site's state file.
+     * @return array<int,int> The comments.
+     */
+    private function blockedComments(int $count, string $mock, array $env, string $state): array
+    {
+        $ids = [];
+        for ($i = 0; $i < $count; $i++) {
+            $ids[] = WpStub::postComment(['comment_content' => "Komentarz testowy {$i} [minos:blokuj] [minos:kategoria=spam]"]);
+        }
+        WpStub::save($state);
+        $this->worker($mock, $env);
+        WpStub::load($state);
+        foreach ($ids as $id) {
+            self::assertSame('zablokowane', WpStub::$meta[$id][Meta::STATUS] ?? null);
+        }
+        WpStub::$userCaps[7] = ['moderate_comments'];
+        WpStub::$currentUser = 7;
+        add_filter('http_request_args', function (array $args): array {
+            if ($this->force !== null) {
+                $args['headers']['X-Minos-Mock-Error'] = $this->force;
+            }
+            return $args;
+        });
+        add_filter('http_response', function (array $response): array {
+            $this->lastBody = (array)json_decode($response['body'], true);
+            return $response;
+        });
+        return $ids;
+    }
+
+    /** Switches the consent as the settings form does: through `update_option`. */
+    private function consent(bool $on): void
+    {
+        update_option(Settings::OPTION, ['report_consent' => $on] + get_option(Settings::OPTION));
+        self::assertSame($on, get_option(Settings::OPTION)['report_consent']);
+    }
+
+    /**
+     * What the mock's stand-in for the review holds.
+     *
+     * @return array<string,string> Item id → text.
+     */
+    private function review(): array
+    {
+        $file = $this->dir . '/mock/relayed.json';
+        return is_file($file) ? (array)json_decode((string)file_get_contents($file), true) : [];
     }
 
     /**

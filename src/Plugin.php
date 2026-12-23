@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Minos\WordPress;
 
 use Minos\WordPress\Admin\CommentsScreen;
+use Minos\WordPress\Admin\ReportsScreen;
 use Minos\WordPress\Admin\SettingsPage;
 
 defined('ABSPATH') || exit;
@@ -57,6 +58,18 @@ final class Plugin
     /** @var Stats */
     public $stats;
 
+    /** @var ReportQueue */
+    public $reports;
+
+    /** @var ReportSender */
+    public $reportSender;
+
+    /** @var Consent */
+    public $consent;
+
+    /** @var Decisions */
+    public $decisions;
+
     /**
      * Builds the objects.
      *
@@ -74,6 +87,10 @@ final class Plugin
         $this->notice = new Notice($wp, $this->settings);
         $this->retention = new Retention($wp, $this->log);
         $this->stats = new Stats($wp);
+        $this->reports = new ReportQueue($wp);
+        $this->reportSender = new ReportSender($wp, $this->settings, $this->reports, $this->log);
+        $this->consent = new Consent($wp, $this->settings, $this->reports, $this->reportSender, $this->log);
+        $this->decisions = new Decisions($wp, $this->settings, $this->outcome, $this->reports, $this->log);
     }
 
     /**
@@ -99,6 +116,8 @@ final class Plugin
         $sweeper = $this->sweeper;
         $receiver = $this->receiver;
         $retention = $this->retention;
+        $reportSender = $this->reportSender;
+        $consent = $this->consent;
         $wp = $this->wp;
 
         add_filter('pre_comment_approved', [$submission, 'holdForAssessment'], self::HOLD_PRIORITY, 2);
@@ -123,6 +142,15 @@ final class Plugin
         // Another key or secret ends the gateway's pause, which answered the old one.
         add_action('update_option_' . Settings::KEY_OPTION, [$submission, 'onCredentialsSaved'], 10, 2);
         add_action('update_option_' . Settings::SECRET_OPTION, [$submission, 'onCredentialsSaved'], 10, 2);
+        // A moderator's decision against a verdict is reported (shared rules R1-R5), and the
+        // consent to send its text is taken back when it is switched off (R6).
+        add_action('transition_comment_status', [$this->decisions, 'onStatusChange'], 10, 3);
+        add_action('delete_comment', [$this->decisions, 'onDelete']);
+        add_action('before_delete_post', [$this->decisions, 'onPostDeletion']);
+        add_action('delete_attachment', [$this->decisions, 'onPostDeletion']);
+        add_action(ReportSender::HOOK, [$reportSender, 'run']);
+        add_filter('pre_update_option_' . Settings::OPTION, [$consent, 'beforeSettingsSaved'], 10, 2);
+        add_action('update_option_' . Settings::OPTION, [$consent, 'onSettingsSaved'], 10, 2);
         add_action('comment_form', [$this->notice, 'render']);
         add_action('rest_api_init', static function () use ($receiver): void {
             register_rest_route(Receiver::REST_NAMESPACE, Receiver::ROUTE, [
@@ -133,32 +161,48 @@ final class Plugin
             ]);
         });
         $upgrade = new Upgrade($wp);
-        add_action('init', static function () use ($file, $sweeper, $upgrade, $retention): void {
+        add_action('init', static function () use ($file, $sweeper, $upgrade, $retention, $reportSender): void {
             load_plugin_textdomain(self::TEXT_DOMAIN, false, dirname(plugin_basename($file)) . '/languages');
             // An update replaces the files without activating the plugin again.
             $upgrade->run();
             $sweeper->ensureScheduled();
             $retention->ensureScheduled();
+            $reportSender->ensureScheduled();
         });
 
-        register_activation_hook($file, static function () use ($wp, $sweeper, $upgrade, $retention): void {
+        $settings = $this->settings;
+        register_activation_hook($file, static function ($networkWide = false) use ($wp, $settings, $sweeper, $upgrade, $retention, $reportSender): void {
+            $wp->eachSite($networkWide ? Platform::NETWORK : Platform::THIS_SITE, static function () use ($settings): void {
+                $settings->setLeaving(false);
+            });
             // Created non-autoloaded, so the secrets are not loaded on every request.
             $wp->addOption(Settings::KEY_OPTION, '');
             $wp->addOption(Settings::SECRET_OPTION, '');
             $upgrade->run();
             $sweeper->ensureScheduled();
             $retention->ensureScheduled();
+            $reportSender->ensureScheduled();
         });
-        register_deactivation_hook($file, static function () use ($wp): void {
+        register_deactivation_hook($file, static function ($networkWide = false) use ($wp, $consent): void {
+            $scope = $networkWide ? Platform::NETWORK : Platform::THIS_SITE;
             // Comments still waiting stay held for manual moderation.
-            foreach (self::cronHooks() as $hook) {
-                $wp->unscheduleAll($hook);
-            }
+            $stopCron = static function () use ($wp): void {
+                foreach (self::cronHooks() as $hook) {
+                    $wp->unscheduleAll($hook);
+                }
+            };
+            $wp->eachSite($scope, $stopCron);
+            // WP-Cron stops here, so the consent is taken back now if it can be (R7).
+            $consent->beforeDeactivation($scope);
+            // While the gateway was asked the plugin was still active, and any visit to the
+            // site scheduled the runs again (`init`).
+            $wp->eachSite($scope, $stopCron);
         });
 
         if (is_admin()) {
-            (new SettingsPage($this->settings, $this->log, $receiver, $this->stats))->register();
+            (new SettingsPage($this->settings, $this->log, $receiver, $this->stats, $this->reports))->register();
             (new CommentsScreen($wp, $this->settings, $this->log))->register();
+            (new ReportsScreen($wp, $this->settings, $this->reports, $consent, $this->log))->register();
         }
     }
 
@@ -169,6 +213,6 @@ final class Plugin
      */
     public static function cronHooks(): array
     {
-        return [Sweeper::HOOK, Submission::HOOK_RETRY, Outcome::HOOK_NOTIFY, Retention::HOOK];
+        return [Sweeper::HOOK, Submission::HOOK_RETRY, Outcome::HOOK_NOTIFY, Retention::HOOK, ReportSender::HOOK];
     }
 }

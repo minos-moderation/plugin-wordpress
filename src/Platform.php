@@ -18,6 +18,18 @@ defined('ABSPATH') || exit;
  */
 class Platform
 {
+    /**
+     * Whose sites {@see eachSite} goes through: the current one; every one of the current
+     * network (the plugin is deactivated network-wide); every one of the installation (its
+     * files are deleted, which no network keeps).
+     */
+    public const THIS_SITE = 'site';
+    public const NETWORK = 'network';
+    public const EVERY_SITE = 'every';
+
+    /** How many sites {@see eachSite} reads at once. */
+    private const SITES_PAGE = 100;
+
     /** @var callable():int */
     private $clock;
 
@@ -63,6 +75,136 @@ class Platform
     public function saveOption(string $name, $value, bool $autoload = false): void
     {
         update_option($name, $value, $autoload);
+    }
+
+    /**
+     * Reads an option as the database holds it now, past every cache and every filter:
+     * another process may have changed or deleted it a moment ago.
+     *
+     * @param string $name The option.
+     * @return mixed The value, or null when there is no such option.
+     * @throws \RuntimeException When the database did not answer: that is not a missing option.
+     */
+    public function storedOption(string $name)
+    {
+        global $wpdb;
+        $value = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", $name));
+        if ($value === null && (string)$wpdb->last_error !== '') {
+            throw new \RuntimeException('The option ' . $name . ' was not read.');
+        }
+        return $value === null ? null : maybe_unserialize($value);
+    }
+
+    /**
+     * {@see storedOption} of every option whose name starts so, in the order they were created.
+     *
+     * @param string $prefix The start of the names.
+     * @return array<string,mixed> Name → value.
+     * @throws \RuntimeException When the database did not answer.
+     */
+    public function storedOptions(string $prefix): array
+    {
+        global $wpdb;
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name LIKE %s ORDER BY option_id",
+            $wpdb->esc_like($prefix) . '%'
+        ), ARRAY_A);
+        if ((string)$wpdb->last_error !== '') {
+            throw new \RuntimeException('The options ' . $prefix . '… were not read.');
+        }
+        $options = [];
+        foreach ((array)$rows as $row) {
+            $options[(string)$row['option_name']] = maybe_unserialize($row['option_value']);
+        }
+        return $options;
+    }
+
+    /**
+     * Creates an option, never autoloaded, unless there is one: of two processes that try at
+     * once, one does (`option_name` is a unique key; core's own update lock does the same).
+     *
+     * @param string $name  The option.
+     * @param mixed  $value The value.
+     * @return bool Whether this call created it.
+     * @throws \RuntimeException When the database refused.
+     */
+    public function insertOption(string $name, $value): bool
+    {
+        global $wpdb;
+        $rows = $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+            $name, maybe_serialize($value)
+        ));
+        return $this->written($name, $rows);
+    }
+
+    /**
+     * Replaces an option's value in one conditional `UPDATE`: only while it still holds the
+     * value the caller read. It never creates one.
+     *
+     * The database compares text by the column's collation, which may ignore case, so the two
+     * values must differ in more than that ({@see ReportQueue::change} gives each a token).
+     *
+     * @param string $name The option.
+     * @param mixed  $old  The value {@see storedOption} answered.
+     * @param mixed  $new  The new one.
+     * @return bool Whether this call replaced it.
+     * @throws \RuntimeException When the database refused.
+     */
+    public function swapOption(string $name, $old, $new): bool
+    {
+        global $wpdb;
+        return $this->written($name, $wpdb->update($wpdb->options, ['option_value' => maybe_serialize($new)],
+            ['option_name' => $name, 'option_value' => maybe_serialize($old)]));
+    }
+
+    /**
+     * Deletes an option, in one statement, only while it still holds the value the caller read.
+     *
+     * @param string $name The option.
+     * @param mixed  $old  The value {@see storedOption} answered.
+     * @return bool Whether this call deleted it.
+     * @throws \RuntimeException When the database refused.
+     */
+    public function deleteOptionIf(string $name, $old): bool
+    {
+        global $wpdb;
+        return $this->written($name, $wpdb->delete($wpdb->options,
+            ['option_name' => $name, 'option_value' => maybe_serialize($old)]));
+    }
+
+    /**
+     * What a write of its own to the options table did; WordPress's copy of it goes.
+     *
+     * @param string    $name The option.
+     * @param int|false $rows What `$wpdb` answered: how many rows changed, or a refusal.
+     * @return bool Whether a row changed.
+     * @throws \RuntimeException When the database refused.
+     */
+    private function written(string $name, $rows): bool
+    {
+        $this->forgetCachedOptions([$name]);
+        if ($rows === false) {
+            throw new \RuntimeException('The option ' . $name . ' was not written.');
+        }
+        return $rows > 0;
+    }
+
+    /**
+     * Makes the next {@see option} of these names read the database. WordPress keeps the
+     * options a request read before, so a long WP-Cron run would not see what another request
+     * changed since. The filters another plugin puts on an option still apply.
+     *
+     * @param array<int,string> $names      The options.
+     * @param bool              $autoloaded Whether one of them may be loaded on every request:
+     *     those are cached together.
+     * @return void
+     */
+    public function forgetCachedOptions(array $names, bool $autoloaded = false): void
+    {
+        foreach (array_merge($autoloaded ? ['alloptions'] : [], ['notoptions'], $names) as $key) {
+            wp_cache_delete($key, 'options');
+        }
     }
 
     /**
@@ -230,6 +372,27 @@ class Platform
     public function currentUserCan(string $capability): bool
     {
         return (bool)current_user_can($capability);
+    }
+
+    /**
+     * The signed-in user of this request.
+     *
+     * @return int The user id, or 0 for nobody.
+     */
+    public function currentUserId(): int
+    {
+        return (int)get_current_user_id();
+    }
+
+    /**
+     * Whether this request is a WP-Cron run. It may carry a person's cookies
+     * (`ALTERNATE_WP_CRON`), but what it does is nobody's decision.
+     *
+     * @return bool The answer.
+     */
+    public function doingCron(): bool
+    {
+        return (bool)wp_doing_cron();
     }
 
     /**
@@ -500,6 +663,83 @@ class Platform
     public function notifyModerator(int $id): void
     {
         wp_new_comment_notify_moderator($id);
+    }
+
+    /**
+     * An e-mail to the administration address, for what no admin page can show any more (the
+     * plugin is being deactivated or deleted).
+     *
+     * @param string $subject The subject.
+     * @param string $text    The text.
+     * @param bool   $network Whether it is about a multisite network's sites: then to the
+     *     network's address, else to the site's.
+     * @return void
+     */
+    public function mailAdministrator(string $subject, string $text, bool $network = false): void
+    {
+        wp_mail((string)($network ? get_site_option('admin_email', '') : get_option('admin_email', '')), $subject, $text);
+    }
+
+    /**
+     * A line in PHP's own error log, for what must outlive the plugin's log. Never with a
+     * comment's text, a key or an exception's message.
+     *
+     * @param string $line The line.
+     * @return void
+     */
+    public function serverLog(string $line): void
+    {
+        error_log($line);
+    }
+
+    /**
+     * Whether this WordPress is a multisite network.
+     *
+     * @return bool The answer.
+     */
+    public function isMultisite(): bool
+    {
+        return (bool)is_multisite();
+    }
+
+    /**
+     * The address of the current site.
+     *
+     * @return string The URL.
+     */
+    public function siteUrl(): string
+    {
+        return (string)home_url('/');
+    }
+
+    /**
+     * Does a step in each site it is for, with that site as WordPress's current one; without
+     * multisite, once. The sites are read in pages, so a large network's list never has to fit
+     * in memory at once.
+     *
+     * @param string             $scope {@see THIS_SITE}, {@see NETWORK} or {@see EVERY_SITE}.
+     * @param callable(int):void $step What to do, given the site's id (0 for {@see THIS_SITE}).
+     *     An exception ends the walk, in the site the caller was in.
+     * @return void
+     */
+    public function eachSite(string $scope, callable $step): void
+    {
+        if ($scope === self::THIS_SITE || !$this->isMultisite()) {
+            $step(0);
+            return;
+        }
+        $query = ['fields' => 'ids', 'number' => self::SITES_PAGE, 'orderby' => 'id', 'order' => 'ASC']
+            + ($scope === self::NETWORK ? ['network_id' => get_current_network_id()] : []);
+        for ($offset = 0; ($ids = (array)get_sites(['offset' => $offset] + $query)) !== []; $offset += self::SITES_PAGE) {
+            foreach ($ids as $id) {
+                switch_to_blog((int)$id);
+                try {
+                    $step((int)$id);
+                } finally {
+                    restore_current_blog();
+                }
+            }
+        }
     }
 
     /**

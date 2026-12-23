@@ -34,7 +34,13 @@ final class UninstallTest extends IntegrationTestCase
         if (!defined('WP_UNINSTALL_PLUGIN')) {
             define('WP_UNINSTALL_PLUGIN', 'minos-moderation/minos-moderation.php');
         }
+        // The gateway does not answer the withdrawal either, which is told in PHP's error log.
+        $log = (string)tempnam(sys_get_temp_dir(), 'minos-log');
+        $logBefore = (string)ini_set('error_log', $log);
         include dirname(__DIR__, 2) . '/uninstall.php';
+        ini_set('error_log', $logBefore);
+        self::assertStringContainsString('did not confirm the withdrawal', (string)file_get_contents($log));
+        unlink($log);
         wp_cache_flush();
 
         self::assertSame([], self::pluginRows());

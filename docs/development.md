@@ -7,7 +7,7 @@ The administrator's manual is `README.md` (Polish). This page is for developers.
 | Path | What |
 |---|---|
 | `minos-moderation.php` | The plugin header and bootstrap: loads `vendor/autoload.php`, calls `Plugin::boot()`. |
-| `uninstall.php` | Runs `Uninstaller` when the plugin is deleted. |
+| `uninstall.php` | Runs `Uninstaller` when the plugin is deleted: in every site of the installation the consent is withdrawn, then the data goes. |
 | `src/Plugin.php` | Builds the objects and hooks them into WordPress (priorities live here). |
 | `src/Platform.php` | The one adapter: every WordPress function the logic calls. |
 | `src/Settings.php` | The settings, normalised to known values; the key and secret options. |
@@ -19,9 +19,13 @@ The administrator's manual is `README.md` (Polish). This page is for developers.
 | `src/Text.php` | Plain text for the gateway (strip, keep `title`/`alt` text, block tags as line breaks, decode, trim, cut at 3000), link domains, whether a masked text fits, and back to safe HTML. |
 | `src/Upgrade.php` | Brings data an earlier version stored up to date, once per site (`minos_moderation_schema`). |
 | `src/Log.php` | The administrator's error log: codes and statuses, never content or secrets; the shared pause. |
+| `src/Decisions.php` | A moderator's decision against a verdict becomes a report, once (R1, R2, R5). |
+| `src/ReportQueue.php` | What waits for the report routes: reports, withdrawals, and the keys a text left under; one non-autoloaded option a row. |
+| `src/ReportSender.php` | WP-Cron every 5 minutes: `POST /api/v1/b2b/zgloszenia/wycofanie` (whatever the switch), then `POST /api/v1/b2b/zgloszenia`, and what each answer means (R3, R4, R6). |
+| `src/Consent.php` | Takes the consent back: the setting switched off, one comment, deactivation, uninstall (R6, R7). |
 | `src/Stats.php` | The last 7 days on the settings page: comments per outcome, P50/P95 of the time from `202` to the verdict, from the meta the plugin keeps. |
 | `src/Notice.php` | The privacy (RODO) notice under the comment form. |
-| `src/Admin/` | Settings → Minos, the "Minos" comments column and the admin notices. |
+| `src/Admin/` | Settings → Minos, the "Minos" comments column, the admin notices, and what they say about reports and the consent (`ReportsScreen`). |
 | `src/Meta.php` | Every `_minos_*` comment meta key (all removed on uninstall). |
 | `tests/stubs/wordpress.php` | Hand-written stubs of the WordPress functions the plugin calls. |
 | `tests/Unit/` | The real handlers on the stubs. |
@@ -108,7 +112,8 @@ The administrator's manual is `README.md` (Polish). This page is for developers.
 
 With `enabled` off the plugin does nothing: no hold, no submission, no retry, no sweep, and
 the webhook answers `404`. Waiting comments stay in WordPress's queue for a person. Only the
-moderator's e-mail of an outcome applied before and the 30-day retention still run.
+moderator's e-mail of an outcome applied before, the 30-day retention and a withdrawal of
+the consent (R6) still run.
 Switched on without a usable key or secret (`Settings::usable`: what the settings form
 accepts), the plugin holds every new comment and gives it the failure mode at once
 (`brak_konfiguracji` in `_minos_error`), with an error notice on every admin screen (shared
@@ -276,6 +281,76 @@ Decisions worth knowing before changing anything:
   once the limit renews): not implemented, an optional rule (off by default where a
   plugin has it), so not a deviation.
 
+## Reports of wrong verdicts and the consent (R1-R7)
+
+- **What a decision means.** `Decisions` hears `transition_comment_status`: `approved` is
+  `bezpieczne`; `spam`, `trash` and `approved` → `unapproved` are `zablokowane`; spam or
+  trash → `unapproved` is no decision yet. A comment deleted for good loses its meta before
+  its transition fires, so `delete_comment` is heard for one that was approved or held. A
+  comment that goes with its post (`before_delete_post`, `delete_attachment`) is no decision.
+- **Whose.** The signed-in user's, with `moderate_comments`, not the comment's author, not in
+  WP-Cron, not while `Outcome::writing()`. A post's author may hide comments under their own
+  post (`edit_comment`) but is no moderator here, as everywhere in the plugin.
+- **The queue** (`ReportQueue`) is options, one a row, never autoloaded: the comment's meta
+  would go with a comment deleted for good, and one option for the whole queue would lose a
+  row when two requests write it. A report's name carries the comment, the revision and the
+  decision's number. No table, so no migration: an update from an earlier version adds
+  nothing and leaves the consent off. A verdict stored before the update has no `wersja`
+  (sent as `null`) and no profile (the one set now is sent).
+- **Two processes at once.** A run may take minutes, and WP-Cron's lock lasts one, so another
+  run, a withdrawal, a changed key or a deactivation may come in the middle. Rows are read
+  straight from the options table (`Platform::storedOption`, past every cache) and written with
+  one conditional `UPDATE`, only while they still read as they were read
+  (`ReportQueue::change`, `Platform::swapOption`): a write never brings back a text or a row
+  another process deleted. Taking a row to send it is such a write
+  (`ReportQueue::claimReport`), so of two runs one gets it; an answer goes only onto the row
+  its own run took. Every version of a row carries a random token (`rev`), so the comparison
+  does not depend on the column's collation. Rows are created with `INSERT IGNORE`
+  (`option_name` is a unique key), as core's own `WP_Upgrader::create_lock` does. The moderation
+  switch, the key and the consent are read again before every request. A request's age counts
+  from the moment its row was taken.
+- **The order that guards the consent** (`ReportSender::sendReport`): the report is marked as
+  on its way with a text; then the consent and the text are read, from the database
+  (`Settings::consentNow`); then the text is recorded as relayed and the key is read once more,
+  because from that record on the settings form keeps the key; then the request goes. A withdrawal waits while such a
+  mark is fresh (`ReportQueue::STALE_S`), and one confirmed since the mark is asked for
+  again. Switching the consent off stores the withdrawal first
+  (`pre_update_option_…`; a failure leaves the consent on) and once more after the
+  switch, for a report that read the consent in between.
+- **Answers.** Only `{"wycofano": true}` in a `200` ends a withdrawal, so a page some proxy
+  serves in the gateway's place does not; a report's `200` is final whatever it says (R4).
+  Reports keep retry times of their own and neither start nor keep the assessments' pause:
+  the gateway gives them a pool of their own. A reason is logged when it changes, not at every
+  try. The `Retry-After` header is not read: the body carries the same number.
+- **Keys.** A key withdraws only what it relayed, so a withdrawal carries the key's SHA-256
+  fingerprint and goes only under that key, and `minos_moderation_relayed_…` keeps the key
+  from being replaced in the settings form until a withdrawal of everything is confirmed. The
+  gateway's own `401 brak_klucza` to that withdrawal releases it. A text counts as relayed from
+  before its request until the gateway itself says that it is not at the review (its own `4xx`,
+  or `odrzucone`, `wylaczone`, `bez_tresci`), so also when no answer came
+  (`ReportSender::recordText`). An open withdrawal of a key that is no longer set and relayed
+  nothing is dropped: it covers nothing.
+- **The consent gone without the form** (a restored backup, an import): every run, while the
+  consent is off, queues a withdrawal for each key with a relayed text and none open, and
+  deletes the texts that wait (`ReportSender::withdrawWithoutConsent`).
+- **Leaving.** The deactivation hook stops WP-Cron first, then records
+  `minos_moderation_leaving` in every site it is for (`Settings::leaving`: no text is stored
+  or sent, no report goes), and only then asks the gateway: WordPress keeps the plugin active
+  meanwhile, and a run that had started goes on afterwards. The activation hook removes the
+  record; it also ends by itself after an hour, because a restored backup may bring it back.
+  `uninstall.php` records it in every site too (WordPress deletes a plugin that is still
+  active in single sites of a network), then withdraws in every site, then deletes. A
+  deactivation sends nothing for a site that has the consent off and no relayed text on
+  record. The removal sends for every site with a key, because a restored backup may have
+  lost the record: the sites with the consent or a record first, the others in the time that
+  is left (`Consent::withdrawIn`). Both send one request a site, of everything, at most 10 s
+  each and `Consent::TOTAL_S` (30 s) together, even while a text is on its way; a
+  confirmation does not cover that text, so the withdrawal then stays open and the run that
+  sent the text sends it again. When texts may be left (for the removal: whenever the gateway
+  did not confirm) the administrator gets an e-mail, and there is an entry in the plugin's
+  log (deactivation) or PHP's error log (uninstall). An update of the plugin does neither
+  (WordPress deactivates it silently).
+
 ## The shared rules
 
 The rules every Minos plugin shares are client-php's `docs/plugin-behaviour.md`; the
@@ -290,7 +365,7 @@ that tag added (minos-moderation/client-php#16, #17).
 |---|---|---|
 | `F1` | fail-closed by default | `Settings::defaults` (`failure_mode` fail-closed); `nieocenione`, the receive timeout and a verdict the plugin cannot apply go to `Outcome::withoutVerdict` / `failureMode`, never a guess (`SettingsTest::testTheDefaults`, `ReceiverTest::testAnUnassessedCommentFollowsTheFailureMode`, `testAnUnknownQualificationIsNeverReadAsAVerdict`, `SweeperTest::testFailClosedLeavesATimedOutCommentHeld`) |
 | `F2` | a time-out of at least 20 minutes | `Settings::normalise` keeps `timeout_min` within `MIN_TIMEOUT_MIN` (20) and `MAX_TIMEOUT_MIN` (1440), counted from the gateway's `202` (`SettingsTest::testTheTimeoutIsNeverShorterThanTheGatewaysDeliveryWindowWithGrace`, `SweeperTest::testTheTimeoutCountsFromTheGatewaysAcceptance`) |
-| `F3` | switched off: 404, and nothing happens | `Receiver::handle` answers `404` before reading anything; `holdForAssessment`, `submit`, `sendDue` and `Sweeper::run` do nothing; waiting comments stay in WordPress's queue (`SwitchedOffTest::testTheWebhookAnswers404AndChangesNothing`, `testNoRetryAndNoSweepRun`, `testNewCommentsAreLeftAsWordPressDecidedAndTheModeratorIsNotSilenced`, `WebhookRouteTest::testTheRouteTakesOnlyPostAndAnswers404WhileSwitchedOff`). Only the 30-day retention (A8) and an e-mail of an outcome applied before still run |
+| `F3` | switched off: 404, and nothing happens | `Receiver::handle` answers `404` before reading anything; `holdForAssessment`, `submit`, `sendDue` and `Sweeper::run` do nothing; waiting comments stay in WordPress's queue (`SwitchedOffTest::testTheWebhookAnswers404AndChangesNothing`, `testNoRetryAndNoSweepRun`, `testNewCommentsAreLeftAsWordPressDecidedAndTheModeratorIsNotSilenced`, `WebhookRouteTest::testTheRouteTakesOnlyPostAndAnswers404WhileSwitchedOff`). Only the 30-day retention (A8), an e-mail of an outcome applied before and a withdrawal of the consent (R6; `WithdrawalTest::testAWithdrawalIsKeptUntilTheGatewayConfirmsAlsoSwitchedOff`) still run |
 | `F4` | 401 without a usable secret | `Receiver::handle` checks the stored secret with `Settings::validSecret` (16–256 visible ASCII characters, as the form) before `Signature::verify` (`ReceiverTest::testWithoutAConfiguredSecretEveryDeliveryIs401`, `testASecretWrittenStraightIntoTheOptionIsCheckedAsTheSettingsCheckIt`) |
 | `F5a` | retry 429, 5xx, 408, network failures and a 2xx that accepts nothing; only `202` accepts | `Submission::handleAnswer` / `waitForGateway` and the shared pause (`Log::pause`); an item missing from `przyjete` is retried alone (`PauseAndBatchTest::testEveryAnswerThatAsksToWaitHoldsTheNextCommentsForWpCron`, `testA408IsRetriedLikeNoAnswer`, `testAnother2xxIsRetriedAndOnlyThe202AfterItAccepts`, `testACommentTheGatewayDidNotTakeIsRetriedAndTheOthersWait`) |
 | `F5b` | any other 4xx is a configuration error | `Submission::handleAnswer`: the failure mode, a log entry with the code only and an admin notice (`SubmissionTest::testAConfigurationErrorAppliesTheFailureModeAndTellsTheAdministrator`, `testNeitherTheKeyNorTheSecretNorTheContentReachesTheLog`, `PauseAndBatchTest::testARefusalOfTheKeysSetupGivesEveryCommentTheFailureModeAtOnce`) |
@@ -322,14 +397,14 @@ that tag added (minos-moderation/client-php#16, #17).
 | `A5` | a hold is the platform's own state | `pre_comment_approved` → `0`, WordPress's moderation queue; no copy of the comment (`CommentHoldTest::testTheDecisionOfTheLastRunIsWordPressesOwnAndAVerdictNeverPublishesPastIt`, `SubmissionTest::testANewCommentIsHeldAndSentToTheGatewayOnce`) |
 | `A6` | a late verdict also applies to a post the failure mode held | odstępstwo: under fail-closed the receive timeout settles the comment as `nieocenione` (`Outcome::timedOut`), and `Outcome::awaitsVerdict` accepts only a waiting comment or a fail-open publication, so a late verdict for a comment the failure mode held records only its `wsparcie` (A7) and the comment waits for a person (`LateVerdictTest::testAFailClosedTimeoutIsNotReopenedByALateVerdict`); the phpBB and MyBB plugins apply it as if it came in time. The safe direction: nothing is published without a verdict or a person. Kept for 0.1.0, minos-moderation/minos#136 (the fix: `awaitsVerdict` also for `nieocenione` with `_minos_timed_out` on a comment of the current revision still held, the on-time path for it, and no second moderator's e-mail for a late `nieocenione`) |
 | `A7` | `wsparcie` is an active signal for moderators, also after a person's decision, never an automatic removal; a mask is still published | "The support cue" above: the "Minos" column and the comments screen's notice, the moderator's e-mail for a held comment, never spam or unpublished by the plugin, recorded after a decision too (`ReceiverTest::testABlockedCommentWithTheSupportCueIsHeldNeverMarkedAsSpam`, `testTheModeratorsEmailWithTheSupportCueNeverGoesToTheCommentsAuthor`, `LateVerdictTest::testALateVerdictWithTheSupportCueLeavesThePublicationInPlace`, `testALateSupportCueAfterAModeratorsApprovalIsASignalAndNothingElse`, `testTheSupportCueOfAnEarlierRevisionKeepsALaterFailOpenPublicationPublished`, `EndToEndTest::testALateSupportCueAfterAModeratorsApprovalIsRecordedOnceOverHttp`) |
-| `A8` | the plugin's own data (the original, the verdicts) is kept 30 days; the platform's records follow the forum's rules | `Retention`, hourly, also while switched off, 30 days after `_minos_decided_at`; the README names what stays (the comment, its masked version) and that deactivation pauses it (`RetentionTest::testTheDataOfASettledCommentGoesThirtyDaysAfterItWasSettled`, `testItRunsWhileModerationIsOffAndAtMostABatchARun`, `QueryTest::testRetentionComparesTheSettlementMomentAsANumber`) |
-| `R1` | 0.3.0: a moderator's decision against a verdict is reported | odstępstwo: the plugin reports nothing (no call to `/api/v1/b2b/zgloszenia`); minos-moderation/plugin-wordpress#18 |
-| `R2` | 0.3.0: what a report carries | odstępstwo: no reports are built (R1); minos-moderation/plugin-wordpress#18 |
-| `R3` | 0.3.0: the text only behind a consent that is off by default | odstępstwo: there is no consent setting and no report, so no text leaves by this route (R1); minos-moderation/plugin-wordpress#18 |
-| `R4` | 0.3.0: how the answer to a report is handled | odstępstwo: no reports are sent (R1); minos-moderation/plugin-wordpress#18 |
-| `R5` | 0.3.0: one report per moderator decision | odstępstwo: no reports are sent (R1); minos-moderation/plugin-wordpress#18 |
-| `R6` | 0.3.0: a withdrawal of consent is kept and sent again | odstępstwo: the plugin takes no consent and relays no text, so it sends no withdrawal (R3); minos-moderation/plugin-wordpress#18 |
-| `R7` | 0.3.0: everything is withdrawn before the key is revoked or the plugin uninstalled | odstępstwo: nothing is relayed (R3), so uninstalling sends no withdrawal; minos-moderation/plugin-wordpress#18 |
+| `A8` | the plugin's own data (the original, the verdicts) is kept 30 days; the platform's records follow the forum's rules | `Retention`, hourly, also while switched off, 30 days after `_minos_decided_at`; the README names what stays (the comment, its masked version) and that deactivation pauses it (`RetentionTest::testTheDataOfASettledCommentGoesThirtyDaysAfterItWasSettled`, `testItRunsWhileModerationIsOffAndAtMostABatchARun`, `QueryTest::testRetentionComparesTheSettlementMomentAsANumber`). A waiting report goes 30 days after the decision whatever its state, unless its request is on the way (`ReportSender::forgetOld`, `ReportSenderTest::testAReportOnItsWayIsNotForgottenForItsAge`) |
+| `R1` | 0.3.0: a moderator's decision against a verdict is reported; nothing else is | `Decisions` (`transition_comment_status`, `delete_comment`), as "Reports of wrong verdicts and the consent" says (`ReportDecisionTest::testAModeratorRestoringABlockedCommentIsReportedWithTheVerdictsLabels`, `testAModeratorHidingACommentTheGatewayLetThroughIsReported`, `testACommentWithoutAVerdictIsNeverReported`, `testThePluginsOwnDecisionsAreNeverReportedEvenInAModeratorsRequest`, `testThePluginsOwnChangeOfACommentWithAVerdictIsNotReported`, `testNobodyButAModeratorReports`, `testADecisionThatAgreesWithTheGatewayOrIsNoneYetIsNotReported`, `testCommentsThatGoWithTheirPostAreNoDecisions`, `testEmptyingSpamOrTrashReportsNothingMore`, `testAVerdictOnTheBeginningOfALongCommentIsReportedOnlyWhenItBlocked`, `testSwitchedOffNoDecisionIsReported`; on the real WordPress `Integration\ReportTest::testEveryWayToHideACommentIsOneReport`, `testUndoingATrashReportsNothingAndDeletingThePostNeither`, `testThePostsAuthorIsNoModerator`). What WordPress cannot tell, as in phpBB: why a moderator removed a comment, and another plugin's status change in a moderator's request; a held `ocenzurowane` a moderator approves is no report (R1 names only the block and the hide) |
+| `R2` | 0.3.0: what a report carries: the item id, `wersja`, the two labels, the profile | `Outcome::verdict` keeps `_minos_wersja` and this verdict's categories, `Submission::entry` `_minos_profil`; `Decisions::report`, `ReportSender::body` (`ReportSenderTest::testWithoutTheConsentTheRequestCarriesLabelsOnly`, `ReportDecisionTest::testTheReportNamesTheRevisionTheVerdictWasFor`, `testAReportHoldsNothingAboutThePeople`) |
+| `R3` | 0.3.0: the text only behind a consent that is off by default, read when the report is sent | `report_consent` in `Settings::defaults` (off; only `true` counts); `Decisions::assessedText` (the digest of A1); `ReportSender::sendReport` reads the consent from the database after it marked the report as on its way; the texts of the settings page (`WithdrawalTest::testTheConsentIsOffOnAFreshInstallAfterAnUpdateAndForAnythingButTrue`, `testTheSettingsPageSaysWhatIsSentAndTheBoxIsUnchecked`, `ReportDecisionTest::testTheTextIsKeptOnlyWithTheConsentAndOnlyAsItWasAssessed`, `ReportSenderTest::testWithTheConsentTheAssessedTextGoes`, `testTheConsentIsReadWhenTheReportIsSentPastWhatThisRequestReadBefore`, `testAConsentWithdrawnAtTheLastMomentStopsTheText`, `testAFilterMayRefuseTheConsentNeverGiveIt`, `testAFailedReadIsNoWithdrawalAndSendsNothing`, `OverlappingRunsTest::testATextTheWithdrawalDeletedStaysDeletedWhenTheConsentIsBack`, `testATextWithdrawnAfterItsReportWasTakenDoesNotLeave`, `Integration\ReportTest::testTheConsentIsReadFromTheDatabaseWhenTheReportGoes`, `testWithoutTheConsentNoTextIsStoredOrSent`, `EndToEndTest::testTheTextReachesTheReviewOnlyWithTheConsentAndLeavesItWithTheConsent`) |
+| `R4` | 0.3.0: `200` is final; `wylaczone` is no error; `odrzucone` is told; `502`, `429`, `503` are sent again | `ReportSender::sendReport`, `Log::textLost`, `Log::reportError`, `ReportsScreen` (`ReportSenderTest::testA200IsFinalAndOnlyARefusedTextIsTold`, `testAnAnswerThatDidNotCountKeepsTheSameReport`, `testThePauseDoublesUpToAnHourAndTheReportIsForgottenAfterThirtyDays`, `testARunStopsAtTheFirstAnswerThatAsksToWait`, `testAnyOtherRefusalIsToldToTheAdministratorAndNeverResent`, `testSwitchedOffAReportWaitsAndIsForgottenAfterThirtyDays`, `testAFailingRequestKeepsTheReportAndIsLoggedByStepOnly`, `EndToEndTest::testAReportTheMockDidNotCountIsSentAgain`) |
+| `R5` | 0.3.0: one report per moderator decision; a retry is not a second report | `_minos_decyzja` (the label last decided) and `_minos_zgloszenia` (how many were reported), which numbers the report's option, so the same decision queued twice is one row (`ReportDecisionTest::testOneReportPerDecisionAndAReversalIsANewOne`, `testADecisionWhoseMarkWasNotStoredIsStillOneReport`, `testADecisionQueuedAgainLeavesItsReportAsItIs`, `ReportSenderTest::testAReportLeftOnItsWayIsSentAgain`); of two runs one takes a report, in one conditional write (`ReportQueue::claimReport`; `OverlappingRunsTest::testTwoRunsAtOnceSendEachReportOnce`, `testAReportTakenBetweenTheReadAndTheWriteIsNotSentAgain`, `testASlowRunKeepsItsReportsFromTheNextOne`, `testAnAnswerCreatesNoRowThatIsGone`; `Integration\ReportTest::testARowIsWrittenOnlyAsItWasRead`, `testWhatHappensDuringARunCounts`) |
+| `R6` | 0.3.0: a withdrawal is kept and sent again until a `200`, also with the plugin off | `Consent` (the setting switched off, a moderator's action for one comment: `id`), `ReportQueue::withdraw`, `ReportSender::sendWithdrawals`, before the switch is read (`WithdrawalTest`, every test but R7's; `EndToEndTest::testAWithdrawalTheMockRefusesIsKeptUntilItConfirms`; `Integration\ReportTest::testTheRowActionWithdrawsOneCommentsText`), and `ReportSender::withdrawWithoutConsent` for a consent that went off without the form (`testAConsentThatIsOffWithoutTheFormIsWithdrawnByTheNextRun`; `Integration\ReportTest::testAConsentOffInTheDatabaseOnlyIsWithdrawn`). One that covers nothing ends with its key (`testAWithdrawalThatCoversNothingEndsWithItsKey`, `testAWithdrawalThatCoversATextOutlivesItsKey`). odstępstwo: a withdrawal refused as an unknown key (`401` `brak_klucza`) is forgotten, with a log entry, 30 days after the first such refusal, because no key can send it, as in the phpBB plugin (`testAWithdrawalOfAKeyTheGatewayDoesNotKnowIsForgottenAfterThirtyDays`, `testTheThirtyDaysOfAnUnknownKeyCountFromItsFirstRefusal`); minos-moderation/plugin-wordpress#18. Every other one stays (`testARefusedWithdrawalIsToldLoggedOnceAndOutlivesTheThirtyDays`) |
+| `R7` | 0.3.0: everything is withdrawn before the key is revoked or the plugin uninstalled; a gateway that keeps refusing does not block the uninstall | `Uninstaller::run` → `Consent::beforeUninstall` (whenever a key is set, also with the consent off and no text on record; every site of the installation stops its texts first, then each sends one request of at most 10 s, 30 s together, those with the consent or a record first, before any option goes; an e-mail and a line in PHP's error log when it is not confirmed), `Consent::beforeDeactivation` (every site of the network when it is network-wide; an e-mail and a log entry), `SettingsPage::sanitizeKey` (`ReportQueue::keyIsLocked`); the README names the bound and what is left (`WithdrawalTest::testDeletingThePluginWithdrawsEverythingFirst`, `testDeletingThePluginWithdrawsAlsoWithTheConsentOffAndNoRecord`, `testADeletionWithoutARecordThatIsNotConfirmedIsTold`, `testAGatewayThatDoesNotConfirmNeverStopsTheDeletionAndTheAdministratorIsTold`, `testDeactivationWithdrawsWhatWasRelayedAndKeepsWhatIsNotConfirmed`, `testTheKeyIsNotReplacedUntilItsTextsAreWithdrawn`, `testAKeyTheGatewayDoesNotKnowMayBeReplaced`, `testATextThatLeftAfterTheKeyWasRefusedLocksTheKeyAgain`, `testOnlyATextThatMayBeAtTheReviewLocksTheKey`, `testAWithdrawalNeverGoesUnderAnotherKey`, `testADeactivationThatIsNotConfirmedIsLoggedAndMailed`, `OverlappingRunsTest::testADeactivationDuringARunStopsTheTextsThatWait`, `testARunThatStartsDuringTheDeactivationSendsNoTextAndSchedulesNothing`, `testATextOnItsWayDuringADeactivationIsWithdrawnByTheRunThatSentIt`, `testAKeyReplacedAfterTheReportWasTakenStopsTheRun`, `NetworkTest` (the order: `testASiteWithoutTheConsentOrARecordWithdrawsTooAfterTheOthers`; the removal of a plugin that is still active in a site: `testADecisionInAnotherSiteDuringTheRemovalSendsNoText`), `Integration\NetworkTest`, `EndToEndTest::testDeletingThePluginEmptiesTheReview`, `Integration\ReportTest::testUninstallWithdrawsEverythingFirstAndTellsWhenItCouldNot`) |
 | `P1` | the archive carries no lock file, tests or mock, and pins the client | `bin/build-zip.sh` and `.github/scripts/check-release-archive.sh`, run by the `release-archive` job of `tests.yml` on every pull request and by `release.yml`; `composer.lock` pins the client's tag `v0.3.0` ("The client dependency") |
 | `D1` | this file is the one source; `CLAUDE.md` points at it, `docs/development.md` maps it | `CLAUDE.md` (one line), this table; `tests/Repo/ClaudeRulesTest.php` |
 | `D2` | shared compliance scenarios in `scenarios/` | odstępstwo: client-php has no scenarios yet (`v0.3.0` ships none, nor does `main`), so the harness has none to run; minos-moderation/minos#44, step 5 |
@@ -372,6 +447,22 @@ before the text), `comment_moderation_text` (the text and the comment id, in
 `wp_notify_moderator`; once per e-mail on 6.0, once per recipient on 7.1),
 `wp_new_comment_notify_postauthor`, `load_plugin_textdomain`, `register_activation_hook`,
 `register_deactivation_hook`, `WP_UNINSTALL_PLUGIN`.
+
+For the reports (R1-R7), checked against the 6.0 and 7.2 sources, and run on both by
+`tests/Integration/ReportTest.php` except `delete_attachment` and the dispatch of
+`admin-post.php`:
+`transition_comment_status` from `wp_set_comment_status`, `wp_spam_comment`,
+`wp_trash_comment`, `wp_unspam_comment` and `wp_update_comment`; `delete_comment` (before
+the comment's meta goes, in `wp_delete_comment`), `before_delete_post`, `delete_attachment`,
+`pre_update_option_{$option}` (after the sanitising, before the write), `wp_cache_delete` on
+the `options` group (`alloptions`, `notoptions` and one name), `$wpdb->get_var` and
+`get_results` with `esc_like` and `last_error`, `$wpdb->query` (`INSERT IGNORE`), `update` and
+`delete` (the number of rows changed, or `false`), `maybe_serialize` / `maybe_unserialize`, `get_current_user_id`, `wp_doing_cron`, `wp_mail` in `uninstall.php`,
+`comment_row_actions`, `admin_post_{$action}`, `wp_nonce_url`, `check_admin_referer`,
+`wp_safe_redirect`. For a network, by `tests/Integration/NetworkTest.php`: `is_multisite`,
+`get_sites` (`fields`, `number`, `offset`, `orderby`, `network_id`), `get_current_network_id`,
+`switch_to_blog` / `restore_current_blog`, `get_site_option`, `home_url`, and the network-wide
+argument of the activation and deactivation hooks.
 
 ## Tests
 
@@ -422,12 +513,19 @@ change the SHA and the comment together in every workflow. The suite needs `ext-
   `wp_update_comment` / `transition_comment_status` and the e-mails sent in the webhook's
   request, the REST route with the raw body, the maintenance mode's `503`
   (`MaintenanceTest`), WP-Cron's duplicate refusal, `get_comments` with meta and date
-  queries, and uninstalling. To run it, with a MySQL server and a user that may create the
+  queries, uninstalling, and the reports with their queue and the consent (`ReportTest`). To run it, with a MySQL server and a user that may create the
   database:
 
   ```bash
   bin/install-wp-tests.sh wordpress_test <db-user> <db-password> 127.0.0.1:3306 6.0   # or: latest
   vendor/bin/phpunit -c phpunit-integration.xml.dist
+  ```
+
+  `NetworkTest` needs a multisite installation and is skipped without one; CI does not run it
+  yet:
+
+  ```bash
+  WP_MULTISITE=1 vendor/bin/phpunit -c phpunit-integration.xml.dist
   ```
 
   The script takes WordPress from the release tag of its Git mirror

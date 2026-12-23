@@ -112,12 +112,34 @@ final class Meta
      */
     public const TIMED_OUT = '_minos_timed_out';
 
+    /** The profile the comment was sent on, for the report of a wrong verdict. */
+    public const SENT_PROFILE = '_minos_profil';
+
+    /** The verdict's `wersja` (16 hex characters), absent when it carried none. */
+    public const VERSION = '_minos_wersja';
+
+    /**
+     * What a moderator last decided about a comment with a verdict, as a label of the gateway
+     * (`bezpieczne` or `zablokowane`): the same decision again is not reported again
+     * ({@see Decisions}).
+     */
+    public const MODERATOR_LABEL = '_minos_decyzja';
+
+    /** How many of the moderators' decisions about the comment were reported as wrong verdicts. */
+    public const REPORTED = '_minos_zgloszenia';
+
+    /**
+     * The comment's text left the forum with a report: the fingerprint of the key it went
+     * under, a space and the report's item id. A moderator may withdraw it from the review.
+     */
+    public const RELAYED = '_minos_przekazany';
+
     /** Every key above: what `uninstall.php` deletes. */
     public const ALL = [
         self::STATUS, self::WAITING, self::HELD_AT, self::REVISION, self::SUBMITTED_AT, self::WP_APPROVED, self::RETRY_AT,
         self::ATTEMPTS, self::ORIGINAL, self::MASKED, self::SUPPORT, self::SUPPORT_AFTER_DECISION, self::CATEGORIES,
         self::ERROR, self::SENT_CHARS, self::SENT_HASH, self::CUT, self::AUTO_PUBLISHED, self::TIMED_OUT,
-        self::DECIDED_AT,
+        self::DECIDED_AT, self::SENT_PROFILE, self::VERSION, self::MODERATOR_LABEL, self::REPORTED, self::RELAYED,
     ];
 
     /** {@see STATUS} of a comment waiting for its verdict (a wire-style value, Polish). */

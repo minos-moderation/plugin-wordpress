@@ -181,8 +181,14 @@ final class Outcome
         $categories = array_values(array_filter($payload['kategorie'], static function ($label): bool {
             return is_string($label) && preg_match('/^[a-z0-9_]{1,64}$/', $label) === 1;
         }));
-        if ($categories !== []) {
-            $this->wp->setMeta($id, Meta::CATEGORIES, implode(',', $categories));
+        // What a report of a wrong verdict names (shared rule R2): this verdict's, never an
+        // earlier one's.
+        foreach ([Meta::CATEGORIES => implode(',', $categories), Meta::VERSION => (string)$payload['wersja']] as $key => $value) {
+            if ($value !== '') {
+                $this->wp->setMeta($id, $key, $value);
+            } else {
+                $this->wp->deleteMeta($id, $key);
+            }
         }
 
         if ($payload['status'] !== WebhookPayload::ASSESSED) {

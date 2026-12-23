@@ -1,0 +1,416 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Minos\WordPress\Tests\Unit;
+
+use Minos\WordPress\ReportQueue;
+use Minos\WordPress\ReportSender;
+use Minos\WordPress\Settings;
+use WpStub;
+
+/**
+ * Shared rules R3, R5, R6, R7 while two processes work at once: a run may take minutes, and an
+ * administrator withdraws the consent, deactivates the plugin or changes the key, or the next
+ * run starts, while it waits for the gateway. The other process runs here inside the first
+ * one's HTTP request ({@see ReportTestCase::during}) or between two of its statements
+ * ({@see ReportTestCase::before}).
+ */
+final class OverlappingRunsTest extends ReportTestCase
+{
+    private const OTHER_KEY = 'wgb2b_inny_klucz_00000000000000000';
+
+    /** Review of #20, finding 1: a text the withdrawal deleted is not brought back and sent. */
+    public function testADeactivationDuringARunStopsTheTextsThatWait(): void
+    {
+        $this->labelsThenText();
+        $this->during(ReportSender::REPORT_PATH, static function (): void {
+            self::withdrawn();
+            self::counted();
+            call_user_func(WpStub::$lifecycle['deactivate']);
+        });
+
+        $this->runReports();
+
+        self::assertSame([['wszystkie' => true]], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertCount(1, self::sentTo(ReportSender::REPORT_PATH), 'deactivated: the run ends');
+        self::assertSame([], self::textsSent());
+        self::assertSame([''], array_column($this->waiting(), 'text'));
+        self::assertSame([], $this->open());
+        self::assertSame([], WpStub::$mails);
+    }
+
+    /** The same finding, with the consent switched off and on again. */
+    public function testATextTheWithdrawalDeletedStaysDeletedWhenTheConsentIsBack(): void
+    {
+        $this->labelsThenText();
+        self::counted();
+        self::counted();
+        $this->during(ReportSender::REPORT_PATH, function (): void {
+            $this->save(['report_consent' => false]);
+            $this->save(['report_consent' => true]);
+        });
+
+        $this->runReports();
+
+        self::assertTrue($this->plugin->settings->consentNow(), 'the scenario');
+        self::assertCount(2, self::sentTo(ReportSender::REPORT_PATH));
+        self::assertSame([], self::textsSent());
+        self::assertSame([], $this->waiting());
+        self::assertCount(1, $this->open());
+    }
+
+    /** The same finding: one report a decision, whichever run sends it. */
+    public function testTwoRunsAtOnceSendEachReportOnce(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $ids = [$this->restored('Pierwszy.'), $this->restored('Drugi.'), $this->restored('Trzeci.')];
+        WpStub::$requests = [];
+        for ($answer = 0; $answer < 3; $answer++) {
+            self::counted('przekazane');
+        }
+        $this->during(ReportSender::REPORT_PATH, function (): void {
+            $this->otherProcess()->reportSender->run();
+        });
+
+        $this->runReports();
+
+        $sent = array_column(self::sentTo(ReportSender::REPORT_PATH), 'id');
+        sort($sent);
+        self::assertSame(array_map(static function (int $id): string {
+            return 'wp:' . $id;
+        }, $ids), $sent);
+        self::assertSame([], $this->waiting(), 'a row the other run finished is not created again');
+    }
+
+    /** Taking a report is one conditional write: the other run wins between the read and it. */
+    public function testAReportTakenBetweenTheReadAndTheWriteIsNotSentAgain(): void
+    {
+        $this->configure();
+        $this->restored();
+        self::counted();
+        $this->before('UPDATE ' . $this->reportName(), function (): void {
+            $this->otherProcess()->reportSender->run();
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::sentTo(ReportSender::REPORT_PATH));
+        self::assertSame([], $this->waiting());
+    }
+
+    /** The same moment, for a text: a withdrawal of the consent that comes there is not lost. */
+    public function testATextDeletedBetweenTheReadAndTheWriteStaysDeleted(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $name = $this->reportName();
+        self::counted();
+        $this->before('UPDATE ' . $name, static function () use ($name): void {
+            WpStub::$options[$name] = ['text' => '', 'rev' => 'inny'] + WpStub::$options[$name];
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::sentTo(ReportSender::REPORT_PATH));
+        self::assertSame([], self::textsSent());
+    }
+
+    /** A moderator withdraws the one text right after its report was taken; the consent stays. */
+    public function testATextWithdrawnAfterItsReportWasTakenDoesNotLeave(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $name = $this->reportName();
+        self::counted();
+        $this->before('UPDATE ' . $name, function () use ($name): void {
+            $this->before('SELECT ' . Settings::OPTION, function (): void {
+                $this->plugin->reports->dropTexts(null);
+            });
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::sentTo(ReportSender::REPORT_PATH));
+        self::assertSame([], self::textsSent());
+        self::assertSame([], $this->plugin->reports->relayed());
+    }
+
+    public function testAnAnswerCreatesNoRowThatIsGone(): void
+    {
+        $this->configure();
+        $this->restored();
+        $name = $this->reportName();
+        self::refusal(502, 'przekazanie_nieudane');
+        $this->during(ReportSender::REPORT_PATH, static function () use ($name): void {
+            unset(WpStub::$options[$name]);
+        });
+
+        $this->runReports();
+
+        self::assertSame([], $this->waiting());
+    }
+
+    public function testAReportForgottenAfterItWasTakenIsNotSentWithItsText(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $name = $this->reportName();
+        // Between taking the report and reading its text: the consent is read there.
+        $this->before('UPDATE ' . $name, function () use ($name): void {
+            $this->before('SELECT ' . Settings::OPTION, static function () use ($name): void {
+                unset(WpStub::$options[$name]);
+            });
+        });
+
+        $this->runReports();
+
+        self::assertArrayNotHasKey($name, WpStub::$options, 'the scenario ran');
+        self::assertSame([], WpStub::$requests);
+        self::assertSame([], $this->plugin->reports->relayed());
+    }
+
+    /**
+     * Review of plugin-mybb#21, finding 2: how long a request is on its way counts from the
+     * moment the report was taken, however long the run took before.
+     */
+    public function testASlowRunKeepsItsReportsFromTheNextOne(): void
+    {
+        $this->configure();
+        $this->restored('Pierwszy.');
+        $this->restored('Drugi.');
+        WpStub::$requests = [];
+        self::counted();
+        self::counted();
+        $this->during(ReportSender::REPORT_PATH, function (): void {
+            $this->now += 290;
+            $this->during(ReportSender::REPORT_PATH, function (): void {
+                $this->now += 11;
+                $this->otherProcess()->reportSender->run();
+            });
+        });
+
+        $this->runReports();
+
+        self::assertCount(2, self::sentTo(ReportSender::REPORT_PATH));
+        self::assertSame([], $this->waiting());
+    }
+
+    /** A process given up for dead answers after all: the row is the later run's. */
+    public function testALateAnswerDoesNotChangeAReportAnotherRunTookOver(): void
+    {
+        $this->configure();
+        $this->restored();
+        self::refusal(429, 'limit_zgloszen_klucza', 3000);
+        self::refusal(429, 'limit_zgloszen_klucza', 30);
+        $this->during(ReportSender::REPORT_PATH, function (): void {
+            $this->now += ReportQueue::STALE_S;
+            $this->otherProcess()->reportSender->run();
+        });
+
+        $this->runReports();
+
+        self::assertCount(2, WpStub::$requests, 'the scenario: both sent it');
+        self::assertSame($this->now + 3000, $this->waiting()[0]['retry_at']);
+    }
+
+    public function testTwoRunsAtOnceSendAWithdrawalOnce(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->save(['report_consent' => false]);
+        self::withdrawn();
+        $this->during(ReportSender::WITHDRAWAL_PATH, function (): void {
+            $this->otherProcess()->reportSender->run();
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame([], $this->open());
+    }
+
+    /** Consented to again, and sent while the withdrawal of the earlier texts was on its way. */
+    public function testATextThatLeftDuringAWithdrawalIsNotForgottenWithTheEarlierOnes(): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        self::counted('przekazane');
+        self::withdrawn();
+        $this->during(ReportSender::WITHDRAWAL_PATH, function (): void {
+            WpStub::$options[Settings::OPTION]['report_consent'] = true;
+            $this->plugin->reports->add(901, 0, 1, ['item' => 'wp:901', 'wersja' => '', 'from' => 'zablokowane',
+                'category' => '', 'to' => 'bezpieczne', 'profile' => 'forum_adult', 'text' => 'Nowy tekst.']);
+            $this->otherProcess()->reportSender->run();
+        });
+
+        $this->runReports();
+
+        self::assertSame(['Nowy tekst.'], self::textsSent(), 'the scenario');
+        self::assertSame([], $this->open());
+        self::assertSame([$this->plugin->settings->fingerprint()], array_keys($this->plugin->reports->relayed()));
+    }
+
+    /**
+     * Shared rules R6, R7: a text on its way while the plugin is deactivated may arrive after
+     * the withdrawal, and WP-Cron is off afterwards.
+     */
+    public function testATextOnItsWayDuringADeactivationIsWithdrawnByTheRunThatSentIt(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        self::withdrawn();
+        self::counted('przekazane');
+        self::withdrawn();
+        $this->during(ReportSender::REPORT_PATH, function (): void {
+            call_user_func(WpStub::$lifecycle['deactivate']);
+            self::assertCount(1, $this->open(), 'a confirmation does not cover a text still on its way');
+            self::assertCount(1, WpStub::$mails, 'nobody knows yet whether the text is taken back');
+        });
+
+        $this->runReports();
+
+        self::assertCount(2, self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame(ReportSender::WITHDRAWAL_PATH, (string)parse_url((string)end(WpStub::$requests)['url'], PHP_URL_PATH));
+        self::assertSame([], $this->open());
+        self::assertSame([], $this->plugin->reports->relayed());
+    }
+
+    /**
+     * Review of plugin-mybb#21, finding 1: the plugin is still active while its deactivation
+     * waits for the gateway.
+     */
+    public function testARunThatStartsDuringTheDeactivationSendsNoTextAndSchedulesNothing(): void
+    {
+        $this->relay();
+        do_action('init');
+        self::assertCount(1, self::events(ReportSender::HOOK));
+        $blocked = $this->assessed('zablokowane', 'Tekst zatwierdzony w trakcie dezaktywacji.');
+        self::withdrawn();
+        $scheduled = null;
+        $this->during(ReportSender::WITHDRAWAL_PATH, function () use ($blocked, &$scheduled): void {
+            $scheduled = self::events(ReportSender::HOOK);
+            do_action('init');
+            wp_set_comment_status($blocked, 'approve');
+            $this->otherProcess()->reportSender->run();
+        });
+
+        call_user_func(WpStub::$lifecycle['deactivate']);
+
+        self::assertSame([], $scheduled, 'WP-Cron is off before the gateway is asked');
+        self::assertSame([], self::events(ReportSender::HOOK));
+        self::assertSame([''], array_column($this->waiting(), 'text'), 'the decision waits without its text');
+        self::assertCount(1, WpStub::$requests, 'the withdrawal alone');
+        self::assertSame([], $this->plugin->reports->relayed());
+
+        // Active again: the report goes, and so does the text of the next decision.
+        call_user_func(WpStub::$lifecycle['activate']);
+        self::counted();
+        $this->runReports();
+        $this->restored('Następny tekst.');
+        self::counted('przekazane');
+        $this->runReports();
+        self::assertSame(['Następny tekst.'], self::textsSent());
+    }
+
+    /** A text queued before, and a run that starts first thing: no text may leave either. */
+    public function testNoTextLeavesOnceTheDeactivationHasBegun(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $this->plugin->settings->setLeaving(true);
+        self::assertFalse($this->plugin->settings->consentNow());
+        $this->restored('Komentarz zatwierdzony już po jej początku.');
+        self::assertSame('', $this->waiting()[1]['text'], 'nor is one stored');
+        WpStub::$requests = [];
+
+        $this->runReports();
+        self::assertSame([], self::sentTo(ReportSender::REPORT_PATH));
+
+        // A deactivation that broke off, or a restored backup, does not stop them for good.
+        $this->now += Settings::LEAVING_S;
+        self::assertTrue($this->plugin->settings->consentNow());
+        WpStub::$responses = [];
+        self::withdrawn();
+        self::counted();
+        self::counted();
+        $this->runReports();
+        self::assertCount(2, self::sentTo(ReportSender::REPORT_PATH));
+    }
+
+    /** Review of plugin-mybb#21, finding 3. */
+    public function testAKeyReplacedDuringARunIsTheOneTheNextTextLeavesUnder(): void
+    {
+        $this->labelsThenText();
+        self::counted();
+        self::counted('przekazane');
+        $this->during(ReportSender::REPORT_PATH, static function (): void {
+            WpStub::$staleOptions[Settings::KEY_OPTION] = self::KEY;
+            WpStub::$options[Settings::KEY_OPTION] = self::OTHER_KEY;
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::textsSent());
+        self::assertSame(self::OTHER_KEY, end(WpStub::$requests)['args']['headers']['X-Gateway-Key']);
+        self::assertSame([Settings::fingerprintOf(self::OTHER_KEY)], array_keys($this->plugin->reports->relayed()));
+    }
+
+    /** The key is replaced after the report was taken, before its text is recorded as relayed. */
+    public function testAKeyReplacedAfterTheReportWasTakenStopsTheRun(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $done = false;
+        $this->before('INSERT ' . ReportQueue::RELAYED_PREFIX . substr(Settings::fingerprintOf(self::KEY), 0, 32),
+            static function () use (&$done): void {
+                $done = true;
+                WpStub::$staleOptions[Settings::KEY_OPTION] = self::KEY;
+                WpStub::$options[Settings::KEY_OPTION] = self::OTHER_KEY;
+            });
+
+        $this->runReports();
+
+        self::assertTrue($done, 'the scenario ran');
+        self::assertSame([], WpStub::$requests);
+        self::assertSame([], $this->plugin->reports->relayed());
+
+        self::counted('przekazane');
+        $this->runReports();
+        self::assertCount(1, self::textsSent());
+        self::assertSame(self::OTHER_KEY, WpStub::$requests[0]['args']['headers']['X-Gateway-Key']);
+    }
+
+    /** Shared rule F3: moderation switched off during a run ends it. */
+    public function testModerationSwitchedOffDuringARunEndsIt(): void
+    {
+        $this->labelsThenText();
+        self::counted();
+        $this->during(ReportSender::REPORT_PATH, static function (): void {
+            WpStub::$staleOptions[Settings::OPTION] = WpStub::$options[Settings::OPTION];
+            WpStub::$options[Settings::OPTION]['enabled'] = false;
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::sentTo(ReportSender::REPORT_PATH));
+        self::assertCount(1, $this->waiting());
+    }
+
+    /** Two reports wait: the first of labels only, the second with its text. */
+    private function labelsThenText(): void
+    {
+        $this->configure();
+        $this->restored('Pierwszy komentarz.');
+        WpStub::$options[Settings::OPTION]['report_consent'] = true;
+        $this->restored('Drugi komentarz.');
+        WpStub::$requests = [];
+        self::assertSame(['', 'Drugi komentarz.'], array_column($this->waiting(), 'text'), 'the scenario');
+    }
+
+    /** The option of the one report that waits. */
+    private function reportName(): string
+    {
+        self::assertCount(1, $this->plugin->reports->reports());
+        return array_keys($this->plugin->reports->reports())[0];
+    }
+}

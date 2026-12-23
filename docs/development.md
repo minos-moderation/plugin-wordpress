@@ -143,9 +143,13 @@ Decisions worth knowing before changing anything:
   keeps its status; only the verdict is recorded, and its `wsparcie` as the support cue
   noted as one after the decision (below). A comment a person puts back on hold while it
   waits (approved and held, or restored from the trash or from spam) reads like an untouched
-  one, so `Outcome::onStatusChange` settles it as `nieocenione` at once. The plugin's own hold
+  one, so `Outcome::heldByPerson` settles it as `nieocenione` at once. The plugin's own hold
   after an edit is told apart by `Outcome::holdAgain`: `wp_update_comment` fires the
-  transition once more after `edit_comment`.
+  transition once more after `edit_comment`; any other status change ends that mark. A hold
+  asked for while the comment is held already changes no row, so WordPress fires no
+  transition: over the REST API `rest_insert_comment` still shows it
+  (`Submission::onRestInsertComment`), while the list's bulk action tells nobody, which the
+  README says.
 - **Late verdicts.** Under fail-open the timeout publishes and sets
   `_minos_auto_published`; a verdict arriving later is applied (`zablokowane` → hold,
   `ocenzurowane` → per setting), except that a comment with `wsparcie` stays published

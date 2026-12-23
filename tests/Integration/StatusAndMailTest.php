@@ -295,6 +295,50 @@ final class StatusAndMailTest extends IntegrationTestCase
     }
 
     /** An edit after a fail-open publication waits for its own verdict: core tells its status change twice. */
+    /**
+     * How a moderator's REST request finds the comment, and whether it changes the text.
+     *
+     * @return array<string,array{0:string,1:bool,2:bool}>
+     */
+    public static function holdsOverRest(): array
+    {
+        return [
+            'it still waits'                     => [Settings::FAIL_CLOSED, false, false],
+            'the timeout held it'                => [Settings::FAIL_CLOSED, true, false],
+            'the timeout held it, with an edit'  => [Settings::FAIL_CLOSED, true, true],
+            'the timeout published it, with an edit' => [Settings::FAIL_OPEN, true, true],
+        ];
+    }
+
+    /**
+     * `status: hold` over the REST API stands against a verdict that comes later, also where
+     * WordPress changes no row and announces nothing.
+     *
+     * @dataProvider holdsOverRest
+     */
+    public function testAModeratorsHoldOverTheRestApiStands(string $mode, bool $timedOut, bool $edit): void
+    {
+        $this->startGateway(['failure_mode' => $mode]);
+        $id = $this->post('Komentarz testowy, który ktoś wstrzyma.');
+        if ($timedOut) {
+            self::age($id, 21 * 60);
+            do_action(Sweeper::HOOK);
+        }
+        self::assertSame($mode === Settings::FAIL_OPEN ? '1' : '0', self::row($id)['comment_approved'], 'the scenario');
+        wp_set_current_user(self::factory()->user->create(['role' => 'editor']));
+        $request = new \WP_REST_Request('PUT', '/wp/v2/comments/' . $id);
+        $request->set_body_params(['status' => 'hold'] + ($edit ? ['content' => 'Tekst zmieniony przez moderatora.'] : []));
+
+        $response = rest_get_server()->dispatch($request);
+
+        self::assertSame(200, $response->get_status(), (string)wp_json_encode($response->get_data()));
+        $revision = (int)self::stored($id, Meta::REVISION);
+        self::assertSame($edit ? 1 : 0, $revision, 'the scenario: a changed text is the next revision');
+        self::assertSame(200, $this->serveSigned(['id' => 'wp:' . $id . ($revision > 0 ? '.' . $revision : '')]
+            + self::verdict($id, 'bezpieczne')));
+        self::assertSame(['0', Meta::UNASSESSED], [self::row($id)['comment_approved'], self::stored($id, Meta::STATUS)]);
+    }
+
     public function testAnEditAfterAFailOpenPublicationIsHeldUntilItsOwnVerdict(): void
     {
         $this->startGateway(['failure_mode' => Settings::FAIL_OPEN]);

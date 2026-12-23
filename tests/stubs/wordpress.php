@@ -399,8 +399,23 @@ class WP_REST_Request
     /** @var array<string,string> Canonical name → value. */
     private $headers = [];
 
+    /** @var array<string,mixed> */
+    private $params = [];
+
     public function __construct(string $method = 'GET', string $route = '')
     {
+    }
+
+    /** @param mixed $value */
+    public function set_param(string $key, $value): void
+    {
+        $this->params[$key] = $value;
+    }
+
+    /** @return mixed */
+    public function get_param(string $key)
+    {
+        return $this->params[$key] ?? null;
     }
 
     public function set_body(string $body): void

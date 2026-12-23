@@ -137,7 +137,10 @@ Zasady, które obowiązują zawsze:
 - **Decyzja człowieka wygrywa.** Jeśli moderator zatwierdził, usunął albo oznaczył
   komentarz jako spam, zanim przyszedł werdykt, wtyczka tylko zapisuje werdykt. Komentarz,
   który moderator sam wstrzymał z powrotem (np. po zatwierdzeniu albo po przywróceniu
-  z kosza), zostaje wstrzymany i werdykt już go nie zmieni. Sygnał
+  z kosza), zostaje wstrzymany i werdykt już go nie zmieni. Wycofanie zatwierdzenia
+  komentarza, który i tak czeka w moderacji (działanie zbiorcze na liście komentarzy), nie
+  zmienia w WordPressie niczego i wtyczka się o nim nie dowie, więc werdykt nadal może taki
+  komentarz opublikować: żeby temu zapobiec, przenieś go do spamu albo do kosza. Sygnał
   wsparcia działa także wtedy (patrz „Sygnał wsparcia”).
 - **Spóźniony werdykt.** Jeśli przy fail-open komentarz został opublikowany bez werdyktu
   (minął czas oczekiwania), a werdykt nadejdzie później, wtyczka go stosuje: „zablokowane”

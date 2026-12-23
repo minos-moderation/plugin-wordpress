@@ -88,7 +88,7 @@ final class Outcome
 
     /**
      * The comments the plugin put back on hold in this request because their text changed
-     * ({@see holdAgain}).
+     * ({@see holdAgain}), until their status changes again.
      *
      * @var array<int,bool>
      */
@@ -517,8 +517,8 @@ final class Outcome
      * ({@see forgetFailureMode}). When the person put a comment that still waited for its
      * verdict back on hold (one they approved, spammed or trashed before, or one whose
      * publication on its verdict was unfinished because another plugin's hook threw after
-     * WordPress approved it), the comment is settled as `nieocenione` there and then: it reads
-     * like one nobody touched, and the next delivery would publish it over the person's hold.
+     * WordPress approved it), the comment is settled as `nieocenione` there and then
+     * ({@see heldByPerson}).
      *
      * @param mixed $newStatus The new status.
      * @param mixed $oldStatus The old status.
@@ -527,26 +527,51 @@ final class Outcome
      */
     public function onStatusChange($newStatus, $oldStatus, $comment): void
     {
-        if ($this->writing || !is_object($comment) || !isset($comment->comment_ID)) {
+        if (!is_object($comment) || !isset($comment->comment_ID)) {
             return;
         }
         $id = (int)$comment->comment_ID;
+        if ($newStatus !== 'unapproved') {
+            // Whoever changed it: the next hold is not the one the edit announces.
+            unset($this->heldAgain[$id]);
+        }
+        if ($this->writing) {
+            return;
+        }
+        if ($newStatus === 'unapproved' && !isset($this->heldAgain[$id])) {
+            $this->heldByPerson($id);
+        } else {
+            $this->forgetFailureMode($id);
+        }
+    }
+
+    /**
+     * A person put a comment on hold, or asked for that while it was held already: no verdict
+     * and no timeout changes it any more. One that still waited reads like one nobody touched,
+     * and the next delivery would publish it over the person's hold, so it is settled as
+     * `nieocenione`.
+     *
+     * @param int $id The comment.
+     * @return void
+     */
+    public function heldByPerson(int $id): void
+    {
         $this->forgetFailureMode($id);
-        if ($newStatus === 'unapproved' && !isset($this->heldAgain[$id])
-            && $this->wp->meta($id, Meta::STATUS) === Meta::PENDING) {
-            try {
-                $this->settle($id, Meta::UNASSESSED);
-            } catch (\Throwable $e) {
-                // In the person's request: nothing escapes. Without its status and its
-                // waiting keys the comment no longer awaits a verdict, so neither a
-                // redelivery nor the sweep's timeout publishes it over the person's hold.
-                $this->failed(Log::STEP_VERDICT, $id);
-                foreach ([Meta::STATUS, Meta::WAITING, Meta::RETRY_AT] as $key) {
-                    try {
-                        $this->wp->deleteMeta($id, $key);
-                    } catch (\Throwable $ignored) {
-                        // Nothing more can be done here.
-                    }
+        if ($this->wp->meta($id, Meta::STATUS) !== Meta::PENDING) {
+            return;
+        }
+        try {
+            $this->settle($id, Meta::UNASSESSED);
+        } catch (\Throwable $e) {
+            // In the person's request: nothing escapes. Without its status and its
+            // waiting keys the comment no longer awaits a verdict, so neither a
+            // redelivery nor the sweep's timeout publishes it over the person's hold.
+            $this->failed(Log::STEP_VERDICT, $id);
+            foreach ([Meta::STATUS, Meta::WAITING, Meta::RETRY_AT] as $key) {
+                try {
+                    $this->wp->deleteMeta($id, $key);
+                } catch (\Throwable $ignored) {
+                    // Nothing more can be done here.
                 }
             }
         }

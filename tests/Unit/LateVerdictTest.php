@@ -282,6 +282,60 @@ final class LateVerdictTest extends PluginTestCase
         self::assertNull($this->field($id, Meta::WAITING));
     }
 
+    /** Edited, approved and held in one process: the last hold is the moderator's. */
+    public function testAModeratorsHoldAfterAnEditInTheSameProcessStands(): void
+    {
+        $id = $this->autoPublished('Komentarz opublikowany bez werdyktu.');
+        wp_update_comment(['comment_ID' => $id, 'comment_content' => 'Tekst poprawiony przez moderatora.']);
+        self::assertSame(['0', Meta::PENDING], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS)],
+            'the scenario: the plugin held it for its new text');
+        self::assertTrue(wp_set_comment_status($id, 'approve'));
+        self::assertTrue(wp_set_comment_status($id, 'hold'));
+
+        self::assertSame(200, $this->deliver(['id' => "wp:{$id}.1"] + self::verdict($id, 'bezpieczne')));
+
+        self::assertSame(['0', Meta::UNASSESSED], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS)]);
+    }
+
+    /**
+     * @return array<string,array{0:mixed,1:bool,2:string}> What a REST update asks for, whether
+     *     the comment still waits, and whether a verdict publishes it.
+     */
+    public static function restUpdates(): array
+    {
+        return [
+            'hold, held by the timeout' => ['hold', false, '0'],
+            'hold, still waiting'       => ['hold', true, '0'],
+            'its other name'            => ['0', true, '0'],
+            'no status'                 => [null, true, '1'],
+            'no status, after the timeout' => [null, false, '1'],
+        ];
+    }
+
+    /**
+     * WordPress announces no change of status for a hold of a comment that is held already;
+     * the REST API's own action still carries what the moderator asked for.
+     *
+     * @dataProvider restUpdates
+     * @param mixed $status
+     */
+    public function testAHoldAskedForOverTheRestApiStands($status, bool $waiting, string $approved): void
+    {
+        if ($waiting) {
+            $this->configure();
+            $id = $this->post('Komentarz, który czeka.');
+        } else {
+            $id = $this->timedOutHeld('Komentarz wstrzymany po czasie.');
+        }
+        $request = new \WP_REST_Request('PUT', '/wp/v2/comments/' . $id);
+        $request->set_param('status', $status);
+        do_action('rest_insert_comment', get_comment($id), $request, false);
+
+        self::assertSame(200, $this->deliver(self::verdict($id, 'bezpieczne')));
+
+        self::assertSame($approved, $this->field($id, 'comment_approved'));
+    }
+
     /** One a moderator approved, trashed or marked as spam after the timeout keeps that. */
     public function testAModeratorsDecisionAfterAFailClosedTimeoutStands(): void
     {

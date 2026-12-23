@@ -169,7 +169,9 @@ final class Submission
     }
 
     /**
-     * `rest_insert_comment` action: the REST API inserts without `comment_post`.
+     * `rest_insert_comment` action: the REST API inserts without `comment_post`. For an update
+     * it is the one place that shows a person asked for a hold: WordPress fires no transition
+     * when the comment is held already, by the plugin or by the edit in the same request.
      *
      * @param object $comment  The `WP_Comment`.
      * @param mixed  $request  The `WP_REST_Request`.
@@ -180,6 +182,11 @@ final class Submission
     {
         if ($creating === true && is_object($comment) && isset($comment->comment_ID)) {
             $this->start((int)$comment->comment_ID, $comment->comment_approved ?? null);
+        } elseif ($creating === false && is_object($comment) && isset($comment->comment_ID)
+            && $request instanceof \WP_REST_Request
+            && in_array((string)$request->get_param('status'), ['hold', '0'], true)
+            && (string)($comment->comment_approved ?? '') === '0') {
+            $this->outcome->heldByPerson((int)$comment->comment_ID);
         }
     }
 

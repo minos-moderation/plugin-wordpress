@@ -63,7 +63,11 @@ trasę `minos/v1/webhook`. Ta trasa nie wymaga logowania: każde doręczenie jes
 sekretem webhooka, a wtyczka odrzuca (HTTP 401) wszystko, czego podpis się nie zgadza albo
 różni się od zegara serwera o więcej niż 5 minut — oraz każde doręczenie, gdy zapisany
 sekret nie spełnia warunków formularza (16–256 widocznych znaków ASCII), np. wpisany ręcznie
-do bazy.
+do bazy. Gdy doręczenia są odrzucane z powodu podpisu, **Ustawienia → Minos** mówi dlaczego:
+sekret się nie zgadza albo zegar serwera się spieszy lub spóźnia (i o ile sekund), z liczbą
+odrzuconych doręczeń (co najmniej; zapis najwyżej raz na minutę) i czasem ostatniego. Treść
+żądania ani podpis nie są zapisywane. Komunikat znika po pierwszym przyjętym werdykcie, po
+zmianie sekretu albo po 7 dniach.
 
 W trybie konserwacji WordPressa (plik `.maintenance` w czasie aktualizacji, najwyżej
 10 minut) webhook odpowiada HTTP 503, a brama ponawia doręczenie werdyktu do chwili krótko

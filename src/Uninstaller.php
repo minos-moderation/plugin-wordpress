@@ -21,7 +21,8 @@ final class Uninstaller
     /** Every option the plugin writes. */
     public const OPTIONS = [
         Settings::OPTION, Settings::KEY_OPTION, Settings::SECRET_OPTION, Log::OPTION,
-        Log::CONFIG_ERROR_OPTION, Log::PAUSE_OPTION, Log::REPORTING_OPTION, Upgrade::OPTION,
+        Log::CONFIG_ERROR_OPTION, Log::PAUSE_OPTION, Log::REPORTING_OPTION, Log::REJECTED_OPTION,
+        Upgrade::OPTION,
         Settings::LEAVING_OPTION,
     ];
 

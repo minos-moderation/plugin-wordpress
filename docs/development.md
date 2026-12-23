@@ -111,6 +111,16 @@ The administrator's manual is `README.md` (Polish). This page is for developers.
    accepted are past their timeout; those get the failure mode from the retry window, in
    the same pass.
 
+A delivery the webhook refuses for its signature gets `401` and no reason; the administrator
+reads the reason in Settings → Minos (`Log::rejected`, option `minos_moderation_rejected`):
+the answer of `Signature::check`, how many (at least) and when, never the body, the header or
+the secret. "The clock differs by N s" is said only when the MAC is right at another moment, so
+the gateway signed it; N is the smallest tolerance `Signature::check` accepts, because only the
+client reads the header. Any other refusal may be anybody's: the count is written at most once
+a minute for each reason (`Log::REJECTED_EVERY_S`) and stays out of the log, whose 50 entries a
+stranger could otherwise push out. The next accepted delivery or a new secret ends it, as do 7
+days.
+
 With `enabled` off the plugin does nothing: no hold, no submission, no retry, no sweep, and
 the webhook answers `404`. Waiting comments stay in WordPress's queue for a person. Only the
 moderator's e-mail of an outcome applied before, the 30-day retention and a withdrawal of
@@ -373,7 +383,7 @@ that tag added (minos-moderation/client-php#16, #17).
 | `F1` | fail-closed by default | `Settings::defaults` (`failure_mode` fail-closed); `nieocenione`, the receive timeout and a verdict the plugin cannot apply go to `Outcome::withoutVerdict` / `failureMode`, never a guess (`SettingsTest::testTheDefaults`, `ReceiverTest::testAnUnassessedCommentFollowsTheFailureMode`, `testAnUnknownQualificationIsNeverReadAsAVerdict`, `SweeperTest::testFailClosedLeavesATimedOutCommentHeld`) |
 | `F2` | a time-out of at least 20 minutes | `Settings::normalise` keeps `timeout_min` within `MIN_TIMEOUT_MIN` (20) and `MAX_TIMEOUT_MIN` (1440), counted from the gateway's `202` (`SettingsTest::testTheTimeoutIsNeverShorterThanTheGatewaysDeliveryWindowWithGrace`, `SweeperTest::testTheTimeoutCountsFromTheGatewaysAcceptance`) |
 | `F3` | switched off: 404, and nothing happens | `Receiver::handle` answers `404` before reading anything; `holdForAssessment`, `submit`, `sendDue` and `Sweeper::run` do nothing; waiting comments stay in WordPress's queue (`SwitchedOffTest::testTheWebhookAnswers404AndChangesNothing`, `testNoRetryAndNoSweepRun`, `testNewCommentsAreLeftAsWordPressDecidedAndTheModeratorIsNotSilenced`, `WebhookRouteTest::testTheRouteTakesOnlyPostAndAnswers404WhileSwitchedOff`). Only the 30-day retention (A8), an e-mail of an outcome applied before and a withdrawal of the consent (R6; `WithdrawalTest::testAWithdrawalIsKeptUntilTheGatewayConfirmsAlsoSwitchedOff`) still run |
-| `F4` | 401 without a usable secret | `Receiver::handle` checks the stored secret with `Settings::validSecret` (16–256 visible ASCII characters, as the form) before `Signature::verify` (`ReceiverTest::testWithoutAConfiguredSecretEveryDeliveryIs401`, `testASecretWrittenStraightIntoTheOptionIsCheckedAsTheSettingsCheckIt`) |
+| `F4` | 401 without a usable secret | `Receiver::handle` checks the stored secret with `Settings::validSecret` (16–256 visible ASCII characters, as the form) before `Signature::check` (`ReceiverTest::testWithoutAConfiguredSecretEveryDeliveryIs401`, `testASecretWrittenStraightIntoTheOptionIsCheckedAsTheSettingsCheckIt`) |
 | `F5a` | retry 429, 5xx, 408, network failures and a 2xx that accepts nothing; only `202` accepts | `Submission::handleAnswer` / `waitForGateway` and the shared pause (`Log::pause`); an item missing from `przyjete` is retried alone (`PauseAndBatchTest::testEveryAnswerThatAsksToWaitHoldsTheNextCommentsForWpCron`, `testA408IsRetriedLikeNoAnswer`, `testAnother2xxIsRetriedAndOnlyThe202AfterItAccepts`, `testACommentTheGatewayDidNotTakeIsRetriedAndTheOthersWait`) |
 | `F5b` | any other 4xx is a configuration error | `Submission::handleAnswer`: the failure mode, a log entry with the code only and an admin notice (`SubmissionTest::testAConfigurationErrorAppliesTheFailureModeAndTellsTheAdministrator`, `testNeitherTheKeyNorTheSecretNorTheContentReachesTheLog`, `PauseAndBatchTest::testARefusalOfTheKeysSetupGivesEveryCommentTheFailureModeAtOnce`) |
 | `F5c` | a `ponow_za_s` past the time-out: the failure mode at once | `Submission::wait` compares the gateway's `ponow_za_s` as given with the comment's deadline (`SubmissionTest::testADailyLimitTellsTheAdministratorUntilWhenAndAppliesTheFailureModeAtOnce`, `testTheGatewaysPauseIsComparedAsGivenNotAsTheRetryIsCapped`, `PauseAndBatchTest::testThePluginsOwnBackoffNeverGivesTheFailureModeAtOnce`) |

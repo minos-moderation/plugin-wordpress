@@ -264,6 +264,7 @@ final class Submission
     {
         if ($old !== $new) {
             $this->log->endPause();
+            $this->log->clearRejected();
         }
     }
 

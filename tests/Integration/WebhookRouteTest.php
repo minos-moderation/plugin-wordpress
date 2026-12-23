@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Minos\WordPress\Tests\Integration;
 
 use Minos\Client\Signature;
+use Minos\WordPress\Log;
 use Minos\WordPress\Meta;
+use Minos\WordPress\Platform;
 use Minos\WordPress\Settings;
 
 /**
@@ -119,5 +121,28 @@ final class WebhookRouteTest extends IntegrationTestCase
         self::assertSame(404, $this->serveWebhook($body, $headers, 'GET'), 'no such route for GET');
         update_option(Settings::OPTION, ['enabled' => false] + Settings::defaults());
         self::assertSame(404, $this->serveWebhook($body, $headers));
+    }
+
+    /** A refused delivery is counted in the database, and the next accepted one ends the count. */
+    public function testARefusedDeliveryIsCountedUntilOneIsAccepted(): void
+    {
+        $this->configure();
+        $body = (string)json_encode(self::verdict(999999, 'bezpieczne'));
+        $sign = static function (int $at) use ($body): array {
+            return [self::serverName(Signature::HEADER) => Signature::sign(self::SECRET, $body, $at)];
+        };
+        $log = new Log(new Platform());
+
+        self::assertSame(401, $this->serveWebhook($body, $sign(time() - 4000)));
+        self::assertSame(401, $this->serveWebhook($body . ' ', $sign(time())));
+        self::assertSame(401, $this->serveWebhook($body . ' ', $sign(time())));
+
+        $rejections = $log->rejections();
+        self::assertEqualsCanonicalizing([Signature::STALE, Signature::MISMATCH], array_keys($rejections));
+        self::assertSame(1, $rejections[Signature::MISMATCH]['count'], 'one write a minute');
+        self::assertEqualsWithDelta(4000, $rejections[Signature::STALE]['skew'], 5);
+
+        self::assertSame(200, $this->serveWebhook($body, $sign(time())));
+        self::assertSame([], $log->rejections());
     }
 }

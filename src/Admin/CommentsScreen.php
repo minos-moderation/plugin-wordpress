@@ -122,6 +122,9 @@ final class CommentsScreen
                 ? esc_html__('opublikowano bez oceny (fail-open)', 'minos-moderation')
                 : esc_html__('opublikowano bez werdyktu (fail-open); spóźniony werdykt zostanie zastosowany', 'minos-moderation')) . '</small>';
         }
+        if ($this->wp->meta($id, Meta::AUTO_HELD) === '1' && $this->wp->meta($id, Meta::SUBMITTED_AT) !== '') {
+            echo '<br /><small>' . esc_html__('wstrzymano, bo werdykt nie nadszedł na czas; spóźniony werdykt zostanie zastosowany, jeśli nikt wcześniej nie zmieni statusu komentarza', 'minos-moderation') . '</small>';
+        }
         $original = $this->wp->meta($id, Meta::ORIGINAL);
         $comment = $this->wp->comment($id);
         // Only while the content is that original's mask: an edit since replaced the mask.

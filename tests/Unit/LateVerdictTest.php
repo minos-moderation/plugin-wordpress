@@ -13,8 +13,8 @@ use Minos\WordPress\Sweeper;
 use WpStub;
 
 /**
- * A verdict that arrives after the receive timeout, for a comment the plugin published
- * under fail-open meanwhile: applied, unless a person decided in between.
+ * A verdict that arrives after the receive timeout, for a comment the failure mode published
+ * or held meanwhile: applied, unless a person decided in between.
  */
 final class LateVerdictTest extends PluginTestCase
 {
@@ -144,21 +144,170 @@ final class LateVerdictTest extends PluginTestCase
     }
 
     /**
-     * Shared rule A6 is a deviation here (`odstępstwo`, minos-moderation/minos#136): a late
-     * verdict for a comment the failure mode held after the timeout is not applied, so even
-     * `bezpieczne` leaves it held for a person. The phpBB and MyBB plugins apply it.
+     * Shared rule A6: a late verdict for a comment the failure mode held applies as if it had
+     * come in time, once.
+     *
+     * @dataProvider lateVerdicts
+     *
+     * @param array<string,mixed> $settings Settings over fail-closed.
+     * @param array<string,mixed> $extra    Payload fields.
      */
-    public function testAFailClosedTimeoutIsNotReopenedByALateVerdict(): void
+    public function testALateVerdictAppliesToACommentTheFailureModeHeld(array $settings, string $qualification, array $extra, string $approved, string $content): void
     {
-        $this->configure(['failure_mode' => Settings::FAIL_CLOSED]);
-        $id = $this->post('Werdykt nie nadszedł przy fail-closed.');
+        $id = $this->timedOutHeld('no to jest głupi pomysł', $settings);
+        self::assertStringContainsString('spóźniony werdykt zostanie zastosowany', $this->column($id));
+
+        self::assertSame(200, $this->deliver(self::verdict($id, $qualification, $extra + ['kategorie' => ['nekanie']])));
+
+        self::assertSame([$approved, $content, $qualification, 'nekanie'], [$this->field($id, 'comment_approved'),
+            $this->field($id, 'comment_content'), $this->field($id, Meta::STATUS), $this->field($id, Meta::CATEGORIES)]);
+        self::assertNull($this->field($id, Meta::AUTO_HELD));
+        self::assertNull($this->field($id, Meta::AUTO_PUBLISHED));
+        self::assertStringNotContainsString('spóźniony werdykt', $this->column($id));
+        self::assertSame([], self::events(Outcome::HOOK_NOTIFY), 'the moderator was told when the failure mode held it');
+
+        $changes = WpStub::$statusChanges;
+        $this->deliver(self::verdict($id, $qualification === 'bezpieczne' ? 'zablokowane' : 'bezpieczne'));
+        self::assertSame($changes, WpStub::$statusChanges, 'a repeat or a second verdict changes nothing');
+        self::assertSame($qualification, $this->field($id, Meta::STATUS));
+    }
+
+    /** @return array<string,array{0:array<string,mixed>,1:string,2:array<string,mixed>,3:string,4:string}> */
+    public static function lateVerdicts(): array
+    {
+        $text = 'no to jest głupi pomysł';
+        $masked = 'no to jest █████ pomysł';
+        return [
+            'safe'                 => [[], 'bezpieczne', [], '1', $text],
+            'blocked, held'        => [['blocked_mode' => Settings::HOLD], 'zablokowane', [], '0', $text],
+            'blocked, spam'        => [['blocked_mode' => Settings::BLOCKED_SPAM], 'zablokowane', [], 'spam', $text],
+            'censored, published'  => [['censored_mode' => Settings::CENSORED_PUBLISH], 'ocenzurowane', ['ocenzurowany' => $masked], '1', $masked],
+            'censored, held'       => [['censored_mode' => Settings::HOLD], 'ocenzurowane', ['ocenzurowany' => $masked], '0', $text],
+        ];
+    }
+
+    /** Under fail-open the failure mode holds what WordPress itself would hold, and so does a late verdict. */
+    public function testALateSafeVerdictPublishesNothingWordPressItselfHeld(): void
+    {
+        $this->configure(['failure_mode' => Settings::FAIL_OPEN]);
+        $id = $this->post('Komentarz wstrzymany przez samego WordPressa.', 0);
         $this->now += Settings::DEFAULT_TIMEOUT_MIN * 60;
         do_action(Sweeper::HOOK);
+        self::assertSame('1', $this->field($id, Meta::AUTO_HELD), 'the scenario');
+        WpStub::$events = [];
 
-        $this->deliver(self::verdict($id, 'bezpieczne'));
+        self::assertSame(200, $this->deliver(self::verdict($id, 'bezpieczne')));
 
-        self::assertSame('0', $this->field($id, 'comment_approved'));
-        self::assertNull($this->field($id, Meta::AUTO_PUBLISHED));
+        self::assertSame(['0', 'bezpieczne'], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS)]);
+        self::assertSame([], self::events(Outcome::HOOK_NOTIFY), 'told once');
+    }
+
+    /**
+     * A late verdict that decides nothing leaves the comment as the failure mode left it, also
+     * when the administrator switched to fail-open since: `nieocenione`, and `bezpieczne` on a
+     * comment assessed on its beginning only (shared rule S4a).
+     */
+    public function testALateVerdictThatDecidesNothingAppliesNoSecondFailureMode(): void
+    {
+        $unassessed = $this->timedOutHeld('Komentarz, którego brama nie oceni.');
+        $cut = $this->timedOutHeld(str_repeat('długi tekst ', 300));
+        self::assertSame('1', $this->field($cut, Meta::CUT), 'the scenario');
+        $this->configure(['failure_mode' => Settings::FAIL_OPEN]);
+        $changes = WpStub::$statusChanges;
+
+        self::assertSame(200, $this->deliver(['id' => 'wp:' . $unassessed, 'status' => 'nieocenione']));
+        self::assertSame(200, $this->deliver(self::verdict($cut, 'bezpieczne')));
+
+        self::assertSame($changes, WpStub::$statusChanges);
+        self::assertSame([Meta::UNASSESSED, 'bezpieczne'], [$this->field($unassessed, Meta::STATUS), $this->field($cut, Meta::STATUS)]);
+        self::assertSame([], self::events(Outcome::HOOK_NOTIFY));
+    }
+
+    /**
+     * A moderator's decision stands against a late verdict, whichever way the comment is held
+     * again: approved and held, or restored from the trash or from spam.
+     *
+     * @dataProvider decisionsThatEndHeld
+     *
+     * @param array<int,string> $changes The moderator's status changes.
+     */
+    public function testAModeratorsHoldStandsAgainstALateVerdict(array $changes, bool $whileWaiting): void
+    {
+        $this->configure(['failure_mode' => Settings::FAIL_CLOSED]);
+        $id = $this->post('Komentarz, o którym zdecydował moderator.');
+        $decide = static function () use ($id, $changes): void {
+            foreach ($changes as $status) {
+                self::assertTrue(wp_set_comment_status($id, $status));
+            }
+        };
+        if ($whileWaiting) {
+            $decide();
+        }
+        $this->now += Settings::DEFAULT_TIMEOUT_MIN * 60;
+        do_action(Sweeper::HOOK);
+        if (!$whileWaiting) {
+            $decide();
+        }
+        self::assertSame(['0', null], [$this->field($id, 'comment_approved'), $this->field($id, Meta::AUTO_HELD)]);
+        $before = WpStub::$statusChanges;
+
+        self::assertSame(200, $this->deliver(self::verdict($id, 'bezpieczne')));
+
+        self::assertSame($before, WpStub::$statusChanges);
+        self::assertSame(['0', Meta::UNASSESSED], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS)]);
+    }
+
+    /** @return array<string,array{0:array<int,string>,1:bool}> */
+    public static function decisionsThatEndHeld(): array
+    {
+        $cases = [];
+        foreach (['approved and held' => 'approve', 'restored from the trash' => 'trash', 'restored from spam' => 'spam'] as $name => $first) {
+            $cases[$name . ' after the timeout'] = [[$first, 'hold'], false];
+            $cases[$name . ' while it waited'] = [[$first, 'hold'], true];
+        }
+        return $cases;
+    }
+
+    /** The same while the comment still waits: a verdict in time does not undo the hold either. */
+    public function testAModeratorsHoldStandsAgainstAVerdictInTime(): void
+    {
+        $this->configure();
+        $id = $this->post('Komentarz zatwierdzony i wstrzymany z powrotem.');
+        wp_set_comment_status($id, 'approve');
+        wp_set_comment_status($id, 'hold');
+
+        self::assertSame(200, $this->deliver(self::verdict($id, 'bezpieczne')));
+
+        self::assertSame(['0', Meta::UNASSESSED], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS)]);
+        self::assertNull($this->field($id, Meta::WAITING));
+    }
+
+    /** One a moderator approved, trashed or marked as spam after the timeout keeps that. */
+    public function testAModeratorsDecisionAfterAFailClosedTimeoutStands(): void
+    {
+        foreach (['approve' => '1', 'trash' => 'trash', 'spam' => 'spam'] as $status => $approved) {
+            $id = $this->timedOutHeld('Komentarz rozstrzygnięty przez moderatora: ' . $status . '.');
+            self::assertTrue(wp_set_comment_status($id, $status));
+            $changes = WpStub::$statusChanges;
+
+            self::assertSame(200, $this->deliver(self::verdict($id, $status === 'approve' ? 'zablokowane' : 'bezpieczne')));
+
+            self::assertSame($changes, WpStub::$statusChanges, $status);
+            self::assertSame([$approved, Meta::UNASSESSED], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS)]);
+        }
+    }
+
+    /** Edited after the timeout: the next revision waits, and the old text's verdict changes nothing. */
+    public function testALateVerdictForATextEditedAfterTheTimeoutChangesNothing(): void
+    {
+        $id = $this->timedOutHeld('Komentarz przed poprawką.');
+        wp_update_comment(['comment_ID' => $id, 'comment_content' => 'Komentarz po poprawce.']);
+        self::assertNull($this->field($id, Meta::AUTO_HELD));
+
+        self::assertSame(200, $this->deliver(self::verdict($id, 'bezpieczne')));
+
+        self::assertSame(['0', Meta::PENDING, '1'], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS),
+            $this->field($id, Meta::REVISION)]);
     }
 
     /**
@@ -226,26 +375,26 @@ final class LateVerdictTest extends PluginTestCase
     }
 
     /**
-     * Shared rule A7 for a comment the failure mode held after the timeout, nobody touching
-     * it: the late cue is a signal, and as the comment is held the moderator's e-mail goes
-     * out, once. The comment stays held, its status `nieocenione`.
+     * Shared rules A6 and A7: a late `zablokowane` with `wsparcie` for a comment the failure
+     * mode held keeps it held, never spam, and the moderator gets one more e-mail, because the
+     * first one did not have the cue.
      */
     public function testALateSupportCueForAHeldCommentMailsTheModeratorOnce(): void
     {
-        $id = $this->timedOutHeld('Komentarz testowy wstrzymany po czasie oczekiwania.');
+        $id = $this->timedOutHeld('Komentarz testowy wstrzymany po czasie oczekiwania.', ['blocked_mode' => Settings::BLOCKED_SPAM]);
         $changes = WpStub::$statusChanges;
 
-        self::assertSame(200, $this->deliver(self::verdict($id, 'bezpieczne', ['wsparcie' => true])));
+        self::assertSame(200, $this->deliver(self::verdict($id, 'zablokowane', ['wsparcie' => true])));
 
-        self::assertSame(['0', Meta::UNASSESSED, '1', '1'], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS),
-            $this->field($id, Meta::SUPPORT), $this->field($id, Meta::SUPPORT_AFTER_DECISION)], 'a late safe verdict publishes nothing');
+        self::assertSame(['0', 'zablokowane', '1', null], [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS),
+            $this->field($id, Meta::SUPPORT), $this->field($id, Meta::SUPPORT_AFTER_DECISION)]);
         self::assertSame($changes, WpStub::$statusChanges);
         self::assertSame([[$id]], array_column(self::events(Outcome::HOOK_NOTIFY), 'args'), 'the moderator is told');
 
         // WP-Cron ran the e-mail; the gateway delivers the same verdict again.
         WpStub::$events = [];
         $this->now += 11 * 60;
-        self::assertSame(200, $this->deliver(self::verdict($id, 'bezpieczne', ['wsparcie' => true])));
+        self::assertSame(200, $this->deliver(self::verdict($id, 'zablokowane', ['wsparcie' => true])));
         self::assertSame([], self::events(Outcome::HOOK_NOTIFY), 'one signal, not two');
     }
 

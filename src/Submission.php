@@ -202,7 +202,7 @@ final class Submission
         $unassessed = $status === Meta::PENDING
             || ($status === Meta::UNASSESSED && $this->wp->meta($id, Meta::TIMED_OUT) === '1');
         if (!$this->settings->all()['enabled'] || !$unassessed) {
-            $this->outcome->forgetAutoPublication($id);
+            $this->outcome->forgetFailureMode($id);
             return;
         }
         // Not sent yet, or the text is unchanged (an edit of the author's name, say): the
@@ -319,7 +319,7 @@ final class Submission
         $approved = (string)$comment->comment_approved;
         if ($approved === '1' && $this->wp->meta($id, Meta::AUTO_PUBLISHED) === '1') {
             $this->wp->deleteMeta($id, Meta::AUTO_PUBLISHED);
-            if (!$this->wp->setStatus($id, 'hold')) {
+            if (!$this->outcome->holdAgain($id)) {
                 $this->wp->setMeta($id, Meta::AUTO_PUBLISHED, '1');
                 return false;
             }
@@ -331,7 +331,7 @@ final class Submission
         $this->wp->setMeta($id, Meta::WAITING, '1');
         $this->wp->setMeta($id, Meta::HELD_AT, $this->wp->now());
         foreach ([Meta::SUBMITTED_AT, Meta::RETRY_AT, Meta::ATTEMPTS, Meta::SENT_HASH, Meta::SENT_CHARS,
-            Meta::TIMED_OUT, Meta::ERROR, Meta::DECIDED_AT] as $key) {
+            Meta::TIMED_OUT, Meta::AUTO_HELD, Meta::ERROR, Meta::DECIDED_AT] as $key) {
             $this->wp->deleteMeta($id, $key);
         }
         return true;

@@ -83,7 +83,7 @@ za udane i werdykt przepadnie.
 | Sekret webhooka | — | Służy wyłącznie do sprawdzania podpisu werdyktów i nigdy nie jest wysyłany. Strona pokazuje tylko jego początek. |
 | Profil oceny | `forum_adult` | `forum_adult` — forum dla dorosłych; `forum_teen` — forum dla dzieci i młodzieży. Klucz musi mieć dostęp do wybranego profilu. |
 | Gdy brak werdyktu | fail-closed | Co zrobić z komentarzem bez werdyktu: **fail-open** — opublikować, **fail-closed** — zostawić do ręcznej moderacji. Patrz niżej. |
-| Czas oczekiwania na werdykt | 20 min (od 20 do 1440) | Po tym czasie komentarz bez werdyktu trafia do trybu „Gdy brak werdyktu”. Brama próbuje doręczyć werdykt do chwili krótko przed upływem 15 minut od przyjęcia komentarza (przy domyślnych ustawieniach bramy ok. 12 minut), stąd najmniej 20 minut. Werdykt, który nadejdzie później, jest stosowany do komentarza opublikowanego przy fail-open (patrz niżej); komentarz wstrzymany przy fail-closed zostaje w moderacji i czeka na decyzję człowieka. |
+| Czas oczekiwania na werdykt | 20 min (od 20 do 1440) | Po tym czasie komentarz bez werdyktu trafia do trybu „Gdy brak werdyktu”. Brama próbuje doręczyć werdykt do chwili krótko przed upływem 15 minut od przyjęcia komentarza (przy domyślnych ustawieniach bramy ok. 12 minut), stąd najmniej 20 minut. Werdykt, który nadejdzie później, też jest stosowany, jeśli nikt wcześniej nie zdecydował o komentarzu (patrz „Spóźniony werdykt”). |
 | Komentarz ocenzurowany | opublikuj wersję zamaskowaną | Opublikować tekst z fragmentami zastąpionymi znakami `█` albo zostawić komentarz do ręcznej moderacji. Oryginał zostaje zachowany w danych komentarza. Komentarz dłuższy niż 3000 znaków, komentarz z formatowaniem lub odnośnikami i komentarz, którego wersja zamaskowana nie pasuje do wysłanego tekstu, zawsze zostaje do moderacji (z wersją zamaskowaną w kolumnie **Minos**). |
 | Komentarz zablokowany | zostaw do ręcznej moderacji | Zostawić do moderacji albo oznaczyć jako spam. Komentarz z sygnałem wsparcia zawsze zostaje do moderacji (patrz „Sygnał wsparcia”). |
 | Przekazuj tekst do sprawdzenia przez człowieka | **wyłączone** | Zgoda na wysyłanie **tekstu komentarza** razem ze zgłoszeniem błędnego werdyktu — patrz „Zgłaszanie błędnych werdyktów”. Włącza ją wyłącznie człowiek, nigdy instalacja ani aktualizacja. Wyłączenie cofa zgodę. |
@@ -131,7 +131,9 @@ Zasady, które obowiązują zawsze:
   dyskusji wymagają ręcznego zatwierdzania, komentarz zostaje w moderacji także po
   werdykcie „bezpieczne” — Minos dodaje kontrolę, nigdy jej nie usuwa.
 - **Decyzja człowieka wygrywa.** Jeśli moderator zatwierdził, usunął albo oznaczył
-  komentarz jako spam, zanim przyszedł werdykt, wtyczka tylko zapisuje werdykt. Sygnał
+  komentarz jako spam, zanim przyszedł werdykt, wtyczka tylko zapisuje werdykt. Komentarz,
+  który moderator sam wstrzymał z powrotem (np. po zatwierdzeniu albo po przywróceniu
+  z kosza), zostaje wstrzymany i werdykt już go nie zmieni. Sygnał
   wsparcia działa także wtedy (patrz „Sygnał wsparcia”).
 - **Spóźniony werdykt.** Jeśli przy fail-open komentarz został opublikowany bez werdyktu
   (minął czas oczekiwania), a werdykt nadejdzie później, wtyczka go stosuje: „zablokowane”
@@ -139,9 +141,11 @@ Zasady, które obowiązują zawsze:
   tego, jeśli w międzyczasie ktoś zmienił status komentarza; edycję opisuje rozdział
   „Edycja komentarza”. Komentarz z sygnałem wsparcia zostaje opublikowany (przy
   ustawieniu „opublikuj wersję zamaskowaną” — w wersji zamaskowanej, jeśli ta pasuje),
-  a decyzję podejmuje moderator. Przy fail-closed spóźniony werdykt nie zmienia
-  komentarza, który po upływie czasu oczekiwania został w moderacji: nawet „bezpieczne”
-  go nie publikuje, decyduje moderator (zapisywany jest tylko ewentualny sygnał wsparcia).
+  a decyzję podejmuje moderator. Komentarz, który po upływie czasu oczekiwania został
+  w moderacji (fail-closed), dostaje spóźniony werdykt tak, jakby przyszedł na czas —
+  np. „bezpieczne” go publikuje — także tylko wtedy, gdy nikt nie zmienił jego statusu.
+  Drugiego e-maila o tym samym wstrzymanym komentarzu moderator nie dostaje, chyba że
+  werdykt niesie sygnał wsparcia.
 - **Werdykt dotyczy tylko wysłanego tekstu.** Przed zastosowaniem każdego werdyktu wtyczka
   sprawdza, czy komentarz nadal ma tekst, który wysłała do oceny. Jeśli nie, werdykt nie
   jest stosowany, a komentarz zostaje wstrzymany i wysłany ponownie.
@@ -190,8 +194,8 @@ tekstu komentarza (np. znaczniki tak złożone, że przekraczają limit wyraże�
 PHP) — wtedy nie wysyła niczego w jego miejsce, nawet odczytanej części, a kolumna
 **Minos** podaje powód „nie udało się odczytać całego tekstu komentarza”. Wtedy:
 
-- **fail-closed** (domyślnie) — komentarz zostaje do ręcznej moderacji (także gdy werdykt
-  nadejdzie po czasie oczekiwania — patrz „Spóźniony werdykt”);
+- **fail-closed** (domyślnie) — komentarz zostaje do ręcznej moderacji (werdykt, który
+  nadejdzie po czasie oczekiwania, zostanie jeszcze zastosowany — patrz „Spóźniony werdykt”);
 - **fail-open** — komentarz zostaje opublikowany (o ile WordPress sam by go opublikował).
 
 **Ponawianie.** Gdy brama każe poczekać — odmowa HTTP 429 (limit minutowy, dzienny lub
@@ -403,12 +407,11 @@ z sygnałem w kolumnie **Minos**.
 
 Sygnał wsparcia działa zawsze, także w werdykcie, którego wtyczka już nie stosuje: gdy
 przychodzi po decyzji moderatora (komentarz zatwierdzony, wstrzymany, oznaczony jako spam,
-przeniesiony do kosza albo zmieniony), po zmianie treści komentarza albo po upływie czasu
-oczekiwania. Taki werdykt nie zmienia statusu ani treści komentarza. Jeśli komentarz
+przeniesiony do kosza albo zmieniony) albo po zmianie treści komentarza. Taki werdykt nie zmienia statusu ani treści komentarza. Jeśli komentarz
 wciąż na niego czekał (moderator zdecydował, zanim werdykt nadszedł), wtyczka zapisuje
 werdykt i kategorie, jak mówi zasada „Decyzja człowieka wygrywa”; werdykt, na który
-komentarz już nie czeka (po upływie czasu oczekiwania, po zmianie treści, dla wcześniejszej
-wersji tekstu), nie zapisuje nawet kategorii. W obu przypadkach wtyczka zapisuje sygnał
+komentarz już nie czeka (moderator zdecydował po upływie czasu oczekiwania albo sam wstrzymał
+komentarz z powrotem, treść się zmieniła), nie zapisuje nawet kategorii. W obu przypadkach wtyczka zapisuje sygnał
 wsparcia z dopiskiem, że nadszedł po decyzji moderatora, widoczny w kolumnie **Minos**
 i w powiadomieniu na liście komentarzy.
 O komentarzu, który nadal jest wstrzymany, moderator dostaje też e-mail z informacją

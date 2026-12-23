@@ -93,7 +93,8 @@ The administrator's manual is `README.md` (Polish). This page is for developers.
    page: a daily limit (`limit_dobowy_klucza`) and an overload (`limit_globalny_b2b`,
    `kolejka_pelna`) with their own words, any other with its code.
 4. The webhook applies the verdict to a comment still marked `oczekuje`, or to one the
-   plugin published under fail-open (`_minos_auto_published`), when the verdict is for the
+   failure mode published or held after the timeout and nobody touched since
+   (`_minos_auto_published`, `_minos_auto_held`), when the verdict is for the
    comment's current revision (`_minos_revision`) and the comment still reads as the text
    that was sent (`_minos_sent_hash`); anything else gets `200` and nothing else, and a
    comment whose text changed is reopened as its next revision, which WP-Cron sends (the
@@ -130,12 +131,19 @@ Decisions worth knowing before changing anything:
   is `1`.
 - **A person's decision stands.** A comment that is no longer held when the verdict comes
   keeps its status; only the verdict is recorded, and its `wsparcie` as the support cue
-  noted as one after the decision (below).
+  noted as one after the decision (below). A comment a person puts back on hold while it
+  waits (approved and held, or restored from the trash or from spam) reads like an untouched
+  one, so `Outcome::onStatusChange` settles it as `nieocenione` at once. The plugin's own hold
+  after an edit is told apart by `Outcome::holdAgain`: `wp_update_comment` fires the
+  transition once more after `edit_comment`.
 - **Late verdicts.** Under fail-open the timeout publishes and sets
   `_minos_auto_published`; a verdict arriving later is applied (`zablokowane` → hold,
   `ocenzurowane` → per setting), except that a comment with `wsparcie` stays published
-  (shared rule A7, below). `transition_comment_status` clears the flag, so a person's
-  status change after the publication stands.
+  (shared rule A7, below). A comment the timeout held gets `_minos_auto_held`, written last,
+  and a later verdict applies to it as if it had come in time (shared rule A6), without a
+  second moderator's e-mail unless it brings the cue, and without a second failure mode. A
+  person's status change clears either mark, so it stands; so does an edit, which sends the
+  next revision. A comment held before the update that added the mark waits for a person.
 - **The support cue (shared rule A7).** `wsparcie` is recorded as `_minos_wsparcie` = `1`
   whatever the verdict, and a comment that carries it is never marked as spam nor taken
   off the page by the plugin: `zablokowane` holds it whatever `blocked_mode` says
@@ -157,9 +165,8 @@ Decisions worth knowing before changing anything:
   replaced `wp_notify_moderator` that skips the filter sends WordPress's text alone.
   The cue is a signal whatever happened to the comment (the owner's decision of
   2026-11-01): a verdict the plugin no longer applies — a person decided (approved, held,
-  spammed, trashed or edited the comment), its text changed since it was sent (an older
-  revision, a write without `edit_comment`), or the failure mode settled it after the
-  timeout — still records its `wsparcie` (`Outcome::supportAfterDecision`, from
+  spammed, trashed or edited the comment) or its text changed since it was sent (an older
+  revision, a write without `edit_comment`) — still records its `wsparcie` (`Outcome::supportAfterDecision`, from
   `Receiver::handle`): `_minos_wsparcie` and `_minos_wsparcie_po_decyzji` = `1`, the note
   "after the moderator's decision" in the column and the e-mail, and for a comment that is
   held and no longer waits the moderator's e-mail from WP-Cron. Nothing else of that
@@ -395,7 +402,7 @@ that tag added (minos-moderation/client-php#16, #17).
 | `A3` | fail-open is marked; a late verdict applies | `_minos_auto_published`, `Outcome::applyLate`; a person's status change clears the mark (`Outcome::onStatusChange`) (`LateVerdictTest::testALateBlockedVerdictHoldsTheComment`, `testALateCensoredVerdictFollowsTheSetting`, `testAPersonsDecisionAfterThePublicationStands`, `StatusAndMailTest::testALateVerdictHoldsAFailOpenPublicationNobodyTouched`) |
 | `A4` | notifications once, sent by the plugin where approval sends none | `notify_moderator` holds WordPress's e-mail back while a comment waits; a hold sends it from WP-Cron; an approval mails the post's author from core, once (`ReceiverTest::testEachEmailGoesOutOnce`, `testAHeldCommentApprovedBeforeTheCronRunsMailsTheAuthorOnce`, `SubmissionTest::testTheModeratorsEmailWaitsForTheVerdict`, `StatusAndMailTest::testASafeVerdictPublishesAndCoreMailsThePostsAuthorInsideTheWebhookRequest`) |
 | `A5` | a hold is the platform's own state | `pre_comment_approved` → `0`, WordPress's moderation queue; no copy of the comment (`CommentHoldTest::testTheDecisionOfTheLastRunIsWordPressesOwnAndAVerdictNeverPublishesPastIt`, `SubmissionTest::testANewCommentIsHeldAndSentToTheGatewayOnce`) |
-| `A6` | a late verdict also applies to a post the failure mode held | odstępstwo: under fail-closed the receive timeout settles the comment as `nieocenione` (`Outcome::timedOut`), and `Outcome::awaitsVerdict` accepts only a waiting comment or a fail-open publication, so a late verdict for a comment the failure mode held records only its `wsparcie` (A7) and the comment waits for a person (`LateVerdictTest::testAFailClosedTimeoutIsNotReopenedByALateVerdict`); the phpBB and MyBB plugins apply it as if it came in time. The safe direction: nothing is published without a verdict or a person. Kept for 0.1.0, minos-moderation/minos#136 (the fix: `awaitsVerdict` also for `nieocenione` with `_minos_timed_out` on a comment of the current revision still held, the on-time path for it, and no second moderator's e-mail for a late `nieocenione`) |
+| `A6` | a late verdict also applies to a post the failure mode held | `Outcome::timedOut` marks a comment it held (`_minos_auto_held`), `Outcome::awaitsVerdict` accepts it, and `Outcome::verdict` takes the on-time path, with one e-mail to the moderator (`Outcome::hold`) and no second failure mode; a person's status change (`Outcome::onStatusChange`), an edit (`Submission::reopen`) and a verdict end the mark (`LateVerdictTest::testALateVerdictAppliesToACommentTheFailureModeHeld`, `testALateSafeVerdictPublishesNothingWordPressItselfHeld`, `testALateVerdictThatDecidesNothingAppliesNoSecondFailureMode`, `testAModeratorsHoldStandsAgainstALateVerdict`, `testAModeratorsDecisionAfterAFailClosedTimeoutStands`, `testALateVerdictForATextEditedAfterTheTimeoutChangesNothing`, `FailureIsolationTest::testALateVerdictOnAHeldCommentThatFailsIsFinishedByTheRedelivery`, `StatusAndMailTest::testALateVerdictPublishesACommentTheFailureModeHeldAndNobodyTouched`) |
 | `A7` | `wsparcie` is an active signal for moderators, also after a person's decision, never an automatic removal; a mask is still published | "The support cue" above: the "Minos" column and the comments screen's notice, the moderator's e-mail for a held comment, never spam or unpublished by the plugin, recorded after a decision too (`ReceiverTest::testABlockedCommentWithTheSupportCueIsHeldNeverMarkedAsSpam`, `testTheModeratorsEmailWithTheSupportCueNeverGoesToTheCommentsAuthor`, `LateVerdictTest::testALateVerdictWithTheSupportCueLeavesThePublicationInPlace`, `testALateSupportCueAfterAModeratorsApprovalIsASignalAndNothingElse`, `testTheSupportCueOfAnEarlierRevisionKeepsALaterFailOpenPublicationPublished`, `EndToEndTest::testALateSupportCueAfterAModeratorsApprovalIsRecordedOnceOverHttp`) |
 | `A8` | the plugin's own data (the original, the verdicts) is kept 30 days; the platform's records follow the forum's rules | `Retention`, hourly, also while switched off, 30 days after `_minos_decided_at`; the README names what stays (the comment, its masked version) and that deactivation pauses it (`RetentionTest::testTheDataOfASettledCommentGoesThirtyDaysAfterItWasSettled`, `testItRunsWhileModerationIsOffAndAtMostABatchARun`, `QueryTest::testRetentionComparesTheSettlementMomentAsANumber`). A waiting report goes 30 days after the decision whatever its state, unless its request is on the way (`ReportSender::forgetOld`, `ReportSenderTest::testAReportOnItsWayIsNotForgottenForItsAge`) |
 | `R1` | 0.3.0: a moderator's decision against a verdict is reported; nothing else is | `Decisions` (`transition_comment_status`, `delete_comment`), as "Reports of wrong verdicts and the consent" says (`ReportDecisionTest::testAModeratorRestoringABlockedCommentIsReportedWithTheVerdictsLabels`, `testAModeratorHidingACommentTheGatewayLetThroughIsReported`, `testACommentWithoutAVerdictIsNeverReported`, `testThePluginsOwnDecisionsAreNeverReportedEvenInAModeratorsRequest`, `testThePluginsOwnChangeOfACommentWithAVerdictIsNotReported`, `testNobodyButAModeratorReports`, `testADecisionThatAgreesWithTheGatewayOrIsNoneYetIsNotReported`, `testCommentsThatGoWithTheirPostAreNoDecisions`, `testEmptyingSpamOrTrashReportsNothingMore`, `testAVerdictOnTheBeginningOfALongCommentIsReportedOnlyWhenItBlocked`, `testSwitchedOffNoDecisionIsReported`; on the real WordPress `Integration\ReportTest::testEveryWayToHideACommentIsOneReport`, `testUndoingATrashReportsNothingAndDeletingThePostNeither`, `testThePostsAuthorIsNoModerator`). What WordPress cannot tell, as in phpBB: why a moderator removed a comment, and another plugin's status change in a moderator's request; a held `ocenzurowane` a moderator approves is no report (R1 names only the block and the hide) |

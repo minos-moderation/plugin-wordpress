@@ -355,7 +355,10 @@ Decisions worth knowing before changing anything:
   switch, the deactivation, the key and the consent are read again once the row is taken, before
   every request. A run is for the key it began with: when that one is replaced it gives the row
   back and stops, and the next run is for the new key. A request's age counts from the moment
-  its row was taken.
+  its row was taken. A withdrawal just asked for has no moment of its own (`retry_at` is `0`):
+  the run that has to send it may read a clock behind the one of the process that asked, and
+  after a deactivation no later run comes
+  (`OverlappingRunsTest::testARunWithdrawsItsTextAfterADeactivationWithAnotherClock`).
 - **The order that guards the consent** (`ReportSender::sendReport`): the report is marked as
   on its way with a text; then the consent and the text are read, from the database
   (`Settings::consentNow`); then the text is recorded as relayed and the key is read once more,

@@ -363,8 +363,9 @@ final class ReportSender
         // Only the gateway's own confirmation ends it: a page served in its place does not.
         $confirmed = $answer['status'] === 200 && ($answer['data']['wycofano'] ?? null) === true;
         if ($confirmed && ($textOut || $this->queue->textInFlight())) {
-            // A text on its way may reach the review after this: asked for again once it has.
-            $this->answered($name, $row, ['retry_at' => $this->wp->now()]);
+            // A text on its way may reach the review after this: asked for again once it has, by
+            // the run that sent it, whose clock may be behind this one ({@see ReportQueue::withdraw}).
+            $this->answered($name, $row, ['retry_at' => 0]);
             return self::WAIT;
         }
         if ($confirmed) {

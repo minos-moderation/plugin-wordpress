@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Minos\WordPress\Tests\Unit;
 
 use Minos\WordPress\Platform;
+use Minos\WordPress\Plugin;
 use Minos\WordPress\ReportQueue;
 use Minos\WordPress\ReportSender;
 use Minos\WordPress\Settings;
@@ -39,6 +40,72 @@ final class OverlappingRunsTest extends ReportTestCase
         self::assertSame([''], array_column($this->waiting(), 'text'));
         self::assertSame([], $this->open());
         self::assertSame([], WpStub::$mails);
+    }
+
+    /**
+     * @return array<string,array{0:int}> Seconds the other process's clock is ahead.
+     */
+    public static function clocks(): array
+    {
+        return ['behind' => [-60], 'the same' => [0], 'a second ahead' => [1], 'a minute ahead' => [60]];
+    }
+
+    /**
+     * The deactivation of another process withdraws while a text is on its way, and no later run
+     * comes: the run that sent the text withdraws it, whatever either clock says.
+     *
+     * @dataProvider clocks
+     */
+    public function testARunWithdrawsItsTextAfterADeactivationWithAnotherClock(int $ahead): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored('Tekst w drodze.');
+        self::withdrawn();
+        self::counted('przekazane');
+        self::withdrawn();
+        $this->during(ReportSender::REPORT_PATH, function () use ($ahead): void {
+            $this->processAhead($ahead)->consent->beforeDeactivation();
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::textsSent(), 'the scenario');
+        self::assertCount(2, self::sentTo(ReportSender::WITHDRAWAL_PATH), 'before the text arrived, and after');
+        self::assertSame([], $this->open());
+        self::assertSame([], $this->plugin->reports->relayed());
+    }
+
+    /**
+     * The consent switched off by another process while a text is on its way: the same run sends
+     * the withdrawal.
+     *
+     * @dataProvider clocks
+     */
+    public function testARunWithdrawsItsTextAfterTheConsentWentOffWithAnotherClock(int $ahead): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored('Tekst w drodze.');
+        self::counted('przekazane');
+        self::withdrawn();
+        $this->during(ReportSender::REPORT_PATH, function () use ($ahead): void {
+            $other = $this->processAhead($ahead);
+            $other->reports->withdraw(ReportQueue::ALL, '', $other->settings->fingerprint());
+            WpStub::$options[Settings::OPTION]['report_consent'] = false;
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::textsSent(), 'the scenario');
+        self::assertCount(1, self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame([], $this->open());
+    }
+
+    /** The plugin in another process, on a server with another clock. */
+    private function processAhead(int $seconds): Plugin
+    {
+        return new Plugin(new Platform(function () use ($seconds): int {
+            return $this->now + $seconds;
+        }));
     }
 
     /** The same finding, with the consent switched off and on again. */

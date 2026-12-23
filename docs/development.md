@@ -139,7 +139,10 @@ Decisions worth knowing before changing anything:
 
 - **The plugin never publishes what WordPress itself would hold.** `_minos_wp_approved`
   records WordPress's decision; publishing (a verdict or fail-open) approves only when it
-  is `1`.
+  is `1`. It is `0` as well for a comment created over the REST API with `status: hold` for
+  somebody else (`Submission::onRestInsertComment`; the plugin moderates by the comment's
+  author, and core lets only a moderator name a status): sent and annotated, published by a
+  person alone.
 - **A person's decision stands.** A comment that is no longer held when the verdict comes
   keeps its status; only the verdict is recorded, and its `wsparcie` as the support cue
   noted as one after the decision (below). A comment a person puts back on hold while it
@@ -419,7 +422,7 @@ that tag added (minos-moderation/client-php#16, #17).
 | `S4c` | `ocenzurowane` on a cut post is never applied automatically | `Outcome::action` holds it (`ReceiverTest::testACensoredCutCommentIsHeldWithItsOriginal`) |
 | `S5` | a topic's title (a visible reply subject, a poll) is part of `tekst`; a title is never changed | does not apply: a WordPress comment has no title, subject or poll of its own (the post's title is not part of it and is never sent), and the plugin changes no title |
 | `S6` | an edit of a published post is reassessed (after the capacity decision) | waits for the gateway's capacity decision, as the rule says: an edit of an assessed comment is not sent (`RevisionTest::testAnEditOfAnAssessedCommentIsTheEditorsDecision`); only one that was never assessed is (S3) |
-| `S7` | a post the platform holds is sent and annotated (after the capacity decision) | a comment WordPress itself holds is sent (`_minos_wp_approved` = `0`), its verdict shown in the "Minos" column and never publishing it; `zablokowane` may mark it as spam per `blocked_mode` (`SubmissionTest::testACommentWordPressItselfHeldIsRecordedAsSuch`, `ReceiverTest::testNoVerdictPublishesACommentWordPressItselfHeld`, `testAMaskForACommentWordPressItselfHoldsLeavesItsContent`, `CommentHoldTest::testManualApprovalKeepsACommentHeldAfterASafeVerdict`) |
+| `S7` | a post the platform holds is sent and annotated (after the capacity decision) | a comment WordPress itself holds is sent (`_minos_wp_approved` = `0`), its verdict shown in the "Minos" column and never publishing it; `zablokowane` may mark it as spam per `blocked_mode` (`SubmissionTest::testACommentWordPressItselfHeldIsRecordedAsSuch`, `ReceiverTest::testNoVerdictPublishesACommentWordPressItselfHeld`, `testAMaskForACommentWordPressItselfHoldsLeavesItsContent`, `CommentHoldTest::testManualApprovalKeepsACommentHeldAfterASafeVerdict`); so is one created on hold over the REST API (`CommentHoldTest::testAHoldAskedForWithANewCommentStands`, `SubmissionTest::testAHoldAskedForWithANewCommentStands`) |
 | `A1` | the digest of the sent text is checked before applying | `_minos_sent_hash` of `Text::cut(Text::plain(...))`, the same normalisation at sending and before every verdict (`Outcome::readsAsSent`); a mismatch reopens the next revision (`RevisionTest::testAVerdictForATextTheCommentNoLongerHasIsNeverApplied`, `LateVerdictTest::testTheSupportCueOfATextChangedOnTheQuietIsRecorded`) |
 | `A2a` | a mask has the sent length and differs only in `█` | `Text::maskFits` (`TextTest::testAMaskFitsOnlyAsTheSentTextWithCharactersTurnedIntoBlocks`, `ReceiverTest::testAMaskThatDoesNotFitTheSentTextIsHeldWithTheMaskKept`) |
 | `A2b` | what was sent is what is stored | `Outcome::replaceWithMasked` checks `_minos_sent_chars`, `_minos_sent_hash` and `Text::isPlain` (`ReceiverTest::testAMaskedTextForAnEditedCommentIsNotPublished`, `testACensoredCommentWithMarkupIsHeldWithTheMaskInTheColumn`) |

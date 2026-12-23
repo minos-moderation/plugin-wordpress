@@ -133,7 +133,9 @@ Zasady, które obowiązują zawsze:
 
 - **Wtyczka nie publikuje komentarza, który WordPress sam by wstrzymał.** Jeśli ustawienia
   dyskusji wymagają ręcznego zatwierdzania, komentarz zostaje w moderacji także po
-  werdykcie „bezpieczne” — Minos dodaje kontrolę, nigdy jej nie usuwa.
+  werdykcie „bezpieczne” — Minos dodaje kontrolę, nigdy jej nie usuwa. Tak samo komentarz,
+  który ktoś z prawem moderacji (także integracja) tworzy za inną osobę przez REST API od razu
+  jako wstrzymany (`status: hold`): zostaje oceniony, ale opublikować może go tylko człowiek.
 - **Decyzja człowieka wygrywa.** Jeśli moderator zatwierdził, usunął albo oznaczył
   komentarz jako spam, zanim przyszedł werdykt, wtyczka tylko zapisuje werdykt. Komentarz,
   który moderator sam wstrzymał z powrotem (np. po zatwierdzeniu albo po przywróceniu

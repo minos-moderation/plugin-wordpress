@@ -356,6 +356,71 @@ final class SubmissionTest extends PluginTestCase
         self::assertSame('wp:' . $id, $this->sentBody()['elementy'][0]['id']);
     }
 
+    /**
+     * @return array<string,array{0:mixed,1:int,2:string,3:string}> The status asked for, what
+     *     WordPress decided, the verdict ('' for none in time, under fail-open) and what it leaves.
+     */
+    public static function createdOverRest(): array
+    {
+        return [
+            'hold, a safe verdict'         => ['hold', 1, 'bezpieczne', '0'],
+            'its other name'               => ['0', 1, 'bezpieczne', '0'],
+            'hold, a masked text'          => ['hold', 1, 'ocenzurowane', '0'],
+            'hold, no verdict in time'     => ['hold', 1, '', '0'],
+            'no status, a safe verdict'    => [null, 1, 'bezpieczne', '1'],
+            'no status, a masked text'     => [null, 1, 'ocenzurowane', '1'],
+            'no status, no verdict'        => [null, 1, '', '1'],
+            'another status'               => ['approved', 1, 'bezpieczne', '1'],
+            'no status, held by WordPress' => [null, 0, 'bezpieczne', '0'],
+        ];
+    }
+
+    /**
+     * Written for somebody else over the REST API: a hold asked for stands, and the plugin's own
+     * hold ends with the verdict (shared rule S7).
+     *
+     * @dataProvider createdOverRest
+     * @param mixed $status
+     */
+    public function testAHoldAskedForWithANewCommentStands($status, int $wordpress, string $verdict, string $approved): void
+    {
+        $this->configure(['failure_mode' => Settings::FAIL_OPEN, 'censored_mode' => Settings::CENSORED_PUBLISH]);
+        $data = ['comment_content' => 'Komentarz testowy za kogoś.', 'comment_type' => 'comment', 'user_id' => 9];
+        $id = WpStub::insertComment(['comment_approved' => (string)apply_filters('pre_comment_approved', $wordpress, $data)] + $data);
+        $request = new \WP_REST_Request('POST', '/wp/v2/comments');
+        $request->set_param('status', $status);
+        do_action('rest_insert_comment', WpStub::commentObject($id), $request, true);
+        self::assertTrue($this->pending($id));
+        self::assertSame('wp:' . $id, $this->sentBody()['elementy'][0]['id'], 'sent either way');
+
+        if ($verdict === '') {
+            $this->now += Settings::DEFAULT_TIMEOUT_MIN * 60;
+            do_action('minos_moderation_sweep');
+        } else {
+            self::assertSame(200, $this->deliver(self::verdict($id, $verdict,
+                $verdict === 'ocenzurowane' ? ['ocenzurowany' => 'Komentarz ███████ za kogoś.'] : [])));
+        }
+
+        self::assertSame([$approved, $verdict === '' ? Meta::UNASSESSED : $verdict],
+            [$this->field($id, 'comment_approved'), $this->field($id, Meta::STATUS)]);
+    }
+
+    /** A hold asked for says nothing about a comment the plugin does not moderate. */
+    public function testAHoldAskedForWithACommentThePluginDoesNotModerateSendsNothing(): void
+    {
+        $this->configure();
+        WpStub::$userCaps[7] = ['moderate_comments'];
+        $data = ['comment_content' => 'Komentarz moderatora.', 'comment_type' => 'comment', 'user_id' => 7];
+        self::assertSame(1, apply_filters('pre_comment_approved', 1, $data), 'the scenario: not held by the plugin');
+        $id = WpStub::insertComment(['comment_approved' => '0'] + $data);
+        $request = new \WP_REST_Request('POST', '/wp/v2/comments');
+        $request->set_param('status', 'hold');
+        do_action('rest_insert_comment', WpStub::commentObject($id), $request, true);
+
+        self::assertNull($this->field($id, Meta::STATUS));
+        self::assertSame([], WpStub::$requests);
+    }
+
     public function testAFullQueueRetriesAfterTheGatewaysPause(): void
     {
         $this->configure();

@@ -38,7 +38,10 @@ final class Meta
     /** When the gateway accepted it with `202` (unix seconds). */
     public const SUBMITTED_AT = '_minos_submitted_at';
 
-    /** What WordPress itself decided before the plugin held it: `1` publish, `0` hold. */
+    /**
+     * What was decided before the plugin held it: `1` publish, `0` hold, by WordPress itself or
+     * by the person who created it over the REST API with a hold ({@see Submission}).
+     */
     public const WP_APPROVED = '_minos_wp_approved';
 
     /** When the next submission attempt is due (unix seconds), after a `429`/`503`. */

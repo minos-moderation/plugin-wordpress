@@ -13,17 +13,19 @@ defined('ABSPATH') || exit;
  *
  * All in one value, so the mark and its end are written, restored and removed together. The
  * moment goes first, so the database finds the marks past their end by comparing the value as a
- * number ({@see Platform::commentIdsBefore}). A mark that does not start with one (written
+ * number ({@see Platform::relayedMarks}). A mark that does not start with one (written
  * before the mark carried it) still names what to withdraw, and {@see Retention} dates it.
  */
 final class RelayedMark
 {
     /**
      * What a dated mark starts with, for the database and for PHP. A fingerprint is 64
-     * characters long, so one of digits only is no date. The space stands in brackets, because
-     * `WP_Meta_Query` trims a pattern.
+     * characters long, so one of digits only is no date.
      */
-    public const DATED = '^[0-9]{1,12}[ ]';
+    public const DATED = '^[0-9]{1,12} ';
+
+    /** Seconds within which a mark's moment may stand past the clock ({@see after}). */
+    private const NEAR_S = 3600;
 
     /**
      * The mark of a text that leaves now.
@@ -36,6 +38,23 @@ final class RelayedMark
     public static function of(int $at, string $key, string $item): string
     {
         return $at . ' ' . $key . ' ' . $item;
+    }
+
+    /**
+     * The mark of a text that leaves now, told apart from the comment's mark before it: another
+     * run may have handed the same comment's text over within this second, and each run takes
+     * back only its own mark. So it is dated a second after that one, when need be.
+     *
+     * @param string $before The comment's mark, or '' for none.
+     * @param int    $now    The moment, in unix seconds.
+     * @param string $key    The fingerprint of the key it goes under.
+     * @param string $item   The report's item id.
+     * @return string The value to store.
+     */
+    public static function after(string $before, int $now, string $key, string $item): string
+    {
+        $last = self::handedOverAt($before);
+        return self::of($last !== null && $last >= $now && $last < $now + self::NEAR_S ? $last + 1 : $now, $key, $item);
     }
 
     /**
@@ -61,17 +80,5 @@ final class RelayedMark
     public static function handedOverAt(string $mark): ?int
     {
         return preg_match('/' . self::DATED . '/', $mark) === 1 ? (int)$mark : null;
-    }
-
-    /**
-     * A mark without a date, dated.
-     *
-     * @param int    $at   The moment, in unix seconds.
-     * @param string $mark The value.
-     * @return string The value to store.
-     */
-    public static function dated(int $at, string $mark): string
-    {
-        return $at . ' ' . $mark;
     }
 }

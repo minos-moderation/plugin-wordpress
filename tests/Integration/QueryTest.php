@@ -72,61 +72,79 @@ final class QueryTest extends IntegrationTestCase
         self::assertSame('bezpieczne', self::pluginMeta($young)[Meta::STATUS] ?? null);
     }
 
-    /** The mark of a handed over text: the moment first, compared as a number, then the rest. */
-    public function testRetentionFindsTheMarksPastTheirEndAndTheOnesWithoutADate(): void
+    /** The marks of handed over texts: the moment first, compared as a number, then the rest. */
+    public function testRetentionFindsTheMarksPastTheirEndAndTheOnesItHasToDate(): void
     {
-        $wp = new Platform();
         $now = time();
         $month = Retention::DAYS * 86400;
         $key = hash('sha256', 'klucz testowy');
-        $digits = str_repeat('1234567890', 6) . '1234';
         $marks = [
-            'over'          => RelayedMark::of($now - $month - 60, $key, 'wp:1'),
-            'young'         => RelayedMark::of($now - $month + 3600, $key, 'wp:2'),
-            'no date'       => $key . ' wp:3',
-            'only digits'   => $digits . ' wp:4',
-            'ten digits'    => '9999999999' . substr($key, 10) . ' wp:5',
+            'over'        => RelayedMark::of($now - $month - 60, $key, 'wp:1'),
+            'young'       => RelayedMark::of($now - $month + 3600, $key, 'wp:2'),
+            'no date'     => $key . ' wp:3',
+            'only digits' => str_repeat('1234567890', 6) . '1234 wp:4',
+            'ten digits'  => '9999999999' . substr($key, 10) . ' wp:5',
+            'far ahead'   => RelayedMark::of($now + 400 * 86400, $key, 'wp:6'),
+            'empty'       => '',
+            'serialized'  => 'a:1:{i:0;i:1;}',
+            'no text'     => "żółć \\' 12",
         ];
         $ids = [];
         foreach ($marks as $name => $mark) {
             $ids[$name] = self::factory()->comment->create(['comment_post_ID' => $this->postId, 'comment_approved' => 'spam']);
-            update_comment_meta($ids[$name], Meta::RELAYED, $mark);
+            self::insertMark($ids[$name], $mark);
         }
-        self::assertSame([$ids['no date'], $ids['only digits']], array_slice($wp->commentIdsRelayedWithoutADate(2), 0, 2));
-        self::assertSame([$ids['no date'], $ids['only digits'], $ids['ten digits']], $wp->commentIdsRelayedWithoutADate(200));
+        self::insertMark(987654321, $marks['over']);
+        $wp = new Platform();
+        self::assertCount(9, $wp->relayedMarks($now - $month, $now + 86400, 200), 'every one but the young');
+        self::assertSame([['id' => $ids['over'], 'mark' => $marks['over']], ['id' => $ids['no date'], 'mark' => $marks['no date']]],
+            $wp->relayedMarks($now - $month, $now + 86400, 2));
 
         do_action(Retention::HOOK);
 
-        self::assertSame([], self::pluginMeta($ids['over']));
+        foreach (['over', 'empty', 'serialized', 'no text'] as $name) {
+            self::assertSame([], self::pluginMeta($ids[$name]), $name);
+        }
+        self::assertSame([], self::pluginMeta(987654321), 'also without its comment');
         self::assertSame($marks['young'], self::pluginMeta($ids['young'])[Meta::RELAYED] ?? null);
-        foreach (['no date', 'only digits', 'ten digits'] as $name) {
+        foreach (['no date' => $marks['no date'], 'only digits' => $marks['only digits'], 'ten digits' => $marks['ten digits'],
+            'far ahead' => $key . ' wp:6'] as $name => $rest) {
             $mark = self::pluginMeta($ids[$name])[Meta::RELAYED] ?? '';
             self::assertEqualsWithDelta($now, RelayedMark::handedOverAt($mark), 60, $name);
-            self::assertStringEndsWith(' ' . $marks[$name], $mark);
+            self::assertStringEndsWith(' ' . $rest, $mark);
         }
-        self::assertSame([], $wp->commentIdsRelayedWithoutADate(200));
+        self::assertSame([], $wp->relayedMarks($now - $month, $now + 86400, 200));
     }
 
-    /** What the cleaning writes or removes, it does only over the mark it read. */
-    public function testAMarkIsWrittenAndRemovedOnlyOverTheOneThatWasRead(): void
+    /** One conditional statement: never over another value, and never a new row. */
+    public function testAMarkIsReplacedAndRemovedOnlyWhileItIsTheOneThatWasRead(): void
     {
         $wp = new Platform();
         $id = self::factory()->comment->create(['comment_post_ID' => $this->postId]);
-        $new = RelayedMark::of(time(), hash('sha256', 'klucz testowy'), 'wp:' . $id);
-        update_comment_meta($id, Meta::RELAYED, $new);
+        self::assertFalse($wp->replaceMeta($id, Meta::RELAYED, 'nowy', 'stary'));
+        self::assertSame([], self::pluginMeta($id), 'no row is added');
+        update_comment_meta($id, Meta::RELAYED, 'stary');
+        self::assertFalse($wp->replaceMeta($id, Meta::RELAYED, 'nowy', 'inny'));
+        self::assertFalse($wp->removeMeta($id, Meta::RELAYED, 'inny'));
+        self::assertSame('stary', $wp->meta($id, Meta::RELAYED));
 
-        $wp->deleteMeta($id, Meta::RELAYED, 'inny znacznik');
-        try {
-            $wp->setMeta($id, Meta::RELAYED, 'inny znacznik z datą', 'inny znacznik');
-            self::fail('not stored, so it throws');
-        } catch (\RuntimeException $e) {
-            self::assertSame([Meta::RELAYED => $new], self::pluginMeta($id));
-        }
+        self::assertTrue($wp->replaceMeta($id, Meta::RELAYED, 'nowy', 'stary'));
+        self::assertSame(['nowy', [Meta::RELAYED => 'nowy']], [$wp->meta($id, Meta::RELAYED), self::pluginMeta($id)]);
+        self::assertTrue($wp->removeMeta($id, Meta::RELAYED, 'nowy'));
+        self::assertSame(['', []], [$wp->meta($id, Meta::RELAYED), self::pluginMeta($id)]);
+    }
 
-        $wp->setMeta($id, Meta::RELAYED, 'dalej', $new);
-        self::assertSame([Meta::RELAYED => 'dalej'], self::pluginMeta($id));
-        $wp->deleteMeta($id, Meta::RELAYED, 'dalej');
-        self::assertSame([], self::pluginMeta($id));
+    /**
+     * Stores a mark as it is, whatever WordPress would make of it.
+     *
+     * @param int    $id   The comment.
+     * @param string $mark The value.
+     */
+    private static function insertMark(int $id, string $mark): void
+    {
+        global $wpdb;
+        self::assertSame(1, $wpdb->insert($wpdb->commentmeta, ['comment_id' => $id, 'meta_key' => Meta::RELAYED, 'meta_value' => $mark]));
+        wp_cache_delete($id, 'comment_meta');
     }
 
     public function testTheLastWeeksNumbersAndTheSupportNoticeFindTheRightComments(): void

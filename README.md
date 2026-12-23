@@ -387,13 +387,16 @@ wciąż czekają na werdykt, nie są usuwane.
 Przy komentarzu, którego tekst wyszedł do bramy ze zgłoszeniem błędnego werdyktu, wtyczka
 zapisuje osobny znacznik (`_minos_przekazany`: czas przekazania, skrót klucza i identyfikator
 komentarza w zgłoszeniu, nigdy tekst ani sam klucz). Służy do wycofania tekstu tego jednego
-komentarza. Wtyczka usuwa go **30 dni po ostatnim przekazaniu tekstu**, a nie po rozstrzygnięciu
+komentarza. Wtyczka trzyma go **30 dni od ostatniego przekazania tekstu**, a nie od rozstrzygnięcia
 komentarza — bez względu na to, co stało się ze zgłoszeniem, zgodą, kluczem i wycofaniem.
 Znika wcześniej, gdy moderator wycofa ten tekst, gdy brama potwierdzi wycofanie wszystkich
 przekazanych tekstów, gdy odpowie, że tekst nie trafił do sprawdzenia, albo razem z komentarzem.
-Usuwa go to samo cogodzinne zadanie, więc nie działa ono, gdy wtyczka jest dezaktywowana;
-zaległe znaczniki usuwa po ponownej aktywacji. Znacznik bez zapisanego czasu dostaje go przy
-pierwszym takim przebiegu i znika 30 dni po nim.
+Usuwa go to samo cogodzinne zadanie WP-Cron, w pierwszym przebiegu po upływie tego czasu (gdy
+zaległych jest więcej niż 200 — w kolejnych), a przy dezaktywowanej wtyczce dopiero po jej
+ponownej aktywacji. Usunięcie wtyczki kasuje wszystkie znaczniki od razu. Znacznik bez
+zapisanego czasu (albo z czasem z przyszłości, gdy zegar serwera był zły) dostaje bieżący czas
+w pierwszym takim przebiegu i znika 30 dni po nim, a zapis, który nie wskazuje żadnego tekstu,
+jest w nim usuwany.
 
 Zgłoszenia błędnych werdyktów czekające na wysłanie (z tekstem komentarza tylko przy włączonej
 zgodzie) leżą w opcjach WordPressa `minos_moderation_report_*`: znikają od razu po przyjęciu

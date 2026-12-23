@@ -269,15 +269,13 @@ class Platform
      * @param int        $id    The comment id.
      * @param string     $key   The meta key.
      * @param string|int $value The value.
-     * @param string     $old   Write only over this value, when given: WordPress puts it into
-     *     the condition of its `UPDATE`, and does not unslash it.
      * @return void
      * @throws \RuntimeException When the value is not stored. Its message names the key only.
      */
-    public function setMeta(int $id, string $key, $value, string $old = ''): void
+    public function setMeta(int $id, string $key, $value): void
     {
         $value = (string)$value;
-        if (update_comment_meta($id, $key, wp_slash($value), $old) !== false || $this->meta($id, $key) === $value) {
+        if (update_comment_meta($id, $key, wp_slash($value)) !== false || $this->meta($id, $key) === $value) {
             return;
         }
         throw new \RuntimeException('The comment meta ' . $key . ' was not stored.');
@@ -288,12 +286,106 @@ class Platform
      *
      * @param int    $id  The comment id.
      * @param string $key The meta key.
-     * @param string $old Remove only this value, when given.
      * @return void
      */
-    public function deleteMeta(int $id, string $key, string $old = ''): void
+    public function deleteMeta(int $id, string $key): void
     {
-        delete_comment_meta($id, $key, wp_slash($old));
+        delete_comment_meta($id, $key);
+    }
+
+    /**
+     * Writes a comment meta value over the one the caller read, in one conditional `UPDATE`. A
+     * value another process changed or removed meanwhile stays so: unlike
+     * `update_comment_meta` with a previous value, it never adds a row.
+     *
+     * @param int    $id    The comment id.
+     * @param string $key   The meta key.
+     * @param string $value The new value.
+     * @param string $old   The value as the database holds it.
+     * @return bool Whether this call replaced it.
+     * @throws \RuntimeException When the database refused.
+     */
+    public function replaceMeta(int $id, string $key, string $value, string $old): bool
+    {
+        global $wpdb;
+        return $this->metaWritten($id, $key, $wpdb->update($wpdb->commentmeta, ['meta_value' => $value],
+            ['comment_id' => $id, 'meta_key' => $key, 'meta_value' => $old]));
+    }
+
+    /**
+     * Removes a comment meta value in one statement, only while it is the one the caller read.
+     *
+     * @param int    $id  The comment id.
+     * @param string $key The meta key.
+     * @param string $old The value as the database holds it.
+     * @return bool Whether this call removed it.
+     * @throws \RuntimeException When the database refused.
+     */
+    public function removeMeta(int $id, string $key, string $old): bool
+    {
+        global $wpdb;
+        return $this->metaWritten($id, $key, $wpdb->delete($wpdb->commentmeta,
+            ['comment_id' => $id, 'meta_key' => $key, 'meta_value' => $old]));
+    }
+
+    /**
+     * What a write of its own to the comment meta did; WordPress's copy of it goes.
+     *
+     * @param int       $id   The comment id.
+     * @param string    $key  The meta key.
+     * @param int|false $rows What `$wpdb` answered: how many rows changed, or a refusal.
+     * @return bool Whether a row changed.
+     * @throws \RuntimeException When the database refused. Its message names the key only.
+     */
+    private function metaWritten(int $id, string $key, $rows): bool
+    {
+        wp_cache_delete($id, 'comment_meta');
+        if ($rows === false) {
+            throw new \RuntimeException('The comment meta ' . $key . ' was not written.');
+        }
+        return $rows > 0;
+    }
+
+    /**
+     * Makes the next {@see comment} and {@see meta} of a comment read the database: another
+     * process may have changed or deleted it since this one read it.
+     *
+     * @param int $id The comment id.
+     * @return void
+     */
+    public function forgetCachedComment(int $id): void
+    {
+        wp_cache_delete($id, 'comment');
+        wp_cache_delete($id, 'comment_meta');
+    }
+
+    /**
+     * The marks {@see Retention} has something to do with, oldest first: handed over before a
+     * moment, dated after another, or without a date ({@see RelayedMark}). Read from the meta
+     * table itself, as it holds them: whatever the value is, for each row of a comment, and also
+     * when the comment is gone. The database reads the digits a value starts with as its number.
+     *
+     * @param int $before Unix seconds: a mark from before it has ended.
+     * @param int $after  Unix seconds: a mark from after it has no date a clock could have given.
+     * @param int $limit  The most to return.
+     * @return array<int,array{id:int,mark:string}> The comments' ids and the values.
+     * @throws \RuntimeException When the database did not answer.
+     */
+    public function relayedMarks(int $before, int $after, int $limit): array
+    {
+        global $wpdb;
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT comment_id, meta_value FROM {$wpdb->commentmeta} WHERE meta_key = %s
+                AND (meta_value NOT REGEXP %s OR CAST(meta_value AS SIGNED) < %d OR CAST(meta_value AS SIGNED) > %d)
+                ORDER BY meta_id LIMIT %d",
+            Meta::RELAYED, RelayedMark::DATED, $before, $after, $limit
+        ), ARRAY_A);
+        if ((string)$wpdb->last_error !== '') {
+            throw new \RuntimeException('The comment meta ' . Meta::RELAYED . ' was not read.');
+        }
+        return array_map(static function (array $row): array {
+            return ['id' => (int)$row['comment_id'], 'mark' => (string)$row['meta_value']];
+        }, (array)$rows);
     }
 
     /**
@@ -463,46 +555,22 @@ class Platform
     }
 
     /**
-     * Comments whose meta holds, or starts with, a moment before another ({@see Meta::DECIDED_AT},
-     * {@see Meta::RELAYED}), oldest first: a query by value, run hourly by {@see Retention}
-     * over the comments of the last 30 days and those it has not cleaned yet. The database reads
-     * the digits a value starts with as its number.
+     * Comments settled before a moment ({@see Meta::DECIDED_AT}), oldest first: a query by
+     * value, run hourly by {@see Retention} over the comments settled in the last 30 days and
+     * those it has not cleaned yet.
      *
-     * @param string $key    The meta key.
-     * @param int    $before Unix seconds.
-     * @param int    $limit  The most to return.
+     * @param int $before Unix seconds.
+     * @param int $limit  The most to return.
      * @return array<int,int> Comment ids.
      */
-    public function commentIdsBefore(string $key, int $before, int $limit): array
+    public function commentIdsDecidedBefore(int $before, int $limit): array
     {
         $ids = get_comments([
             'status'       => 'any',
-            'meta_key'     => $key,
+            'meta_key'     => Meta::DECIDED_AT,
             'meta_value'   => $before,
             'meta_compare' => '<',
             'meta_type'    => 'NUMERIC',
-            'fields'       => 'ids',
-            'number'       => $limit,
-            'orderby'      => 'comment_ID',
-            'order'        => 'ASC',
-        ]);
-        return array_map('intval', is_array($ids) ? $ids : []);
-    }
-
-    /**
-     * Comments whose {@see Meta::RELAYED} carries no date yet, oldest first; run hourly by
-     * {@see Retention}, over the comments with that key.
-     *
-     * @param int $limit The most to return.
-     * @return array<int,int> Comment ids.
-     */
-    public function commentIdsRelayedWithoutADate(int $limit): array
-    {
-        $ids = get_comments([
-            'status'       => 'any',
-            'meta_key'     => Meta::RELAYED,
-            'meta_value'   => RelayedMark::DATED,
-            'meta_compare' => 'NOT REGEXP',
             'fields'       => 'ids',
             'number'       => $limit,
             'orderby'      => 'comment_ID',

@@ -7,7 +7,6 @@ namespace Minos\WordPress\Tests\Unit;
 use Minos\WordPress\Admin\ReportsScreen;
 use Minos\WordPress\Log;
 use Minos\WordPress\Meta;
-use Minos\WordPress\Platform;
 use Minos\WordPress\RelayedMark;
 use Minos\WordPress\ReportSender;
 use Minos\WordPress\Retention;
@@ -17,7 +16,8 @@ use WpStub;
 /**
  * Shared rules A8 and R6: the mark that a comment's text was handed to the review goes 30 days
  * after the handover, whatever became of everything else, and until then a moderator can
- * withdraw the text. Invented comments only.
+ * withdraw the text; nothing brings back one that another process removed. Invented comments
+ * only.
  */
 final class RelayedMarkTest extends ReportTestCase
 {
@@ -226,6 +226,7 @@ final class RelayedMarkTest extends ReportTestCase
 
         $this->clean();
         self::assertLessThanOrEqual(5, $left());
+        self::assertGreaterThanOrEqual(5, $left(), 'no more than a batch');
         self::assertNotSame([], WpStub::$queries);
         foreach (WpStub::$queries as $query) {
             self::assertSame(Retention::BATCH, $query['number'] ?? null, 'no query without a bound');
@@ -243,9 +244,9 @@ final class RelayedMarkTest extends ReportTestCase
         foreach ($ids as $id) {
             WpStub::$meta[$id][Meta::RELAYED] = $key . ' wp:' . $id;
         }
-        add_filter('update_comment_metadata', static function ($check, $id) use ($ids) {
-            return $id === $ids[0] ? false : $check;
-        }, 10, 2);
+        $this->before('UPDATE ' . Meta::RELAYED, static function (): void {
+            throw new \RuntimeException('baza');
+        });
 
         $this->clean();
 
@@ -255,11 +256,24 @@ final class RelayedMarkTest extends ReportTestCase
     }
 
     /**
-     * Another process hands the text over again right before the run writes.
-     *
-     * @dataProvider kinds
+     * @return array<string,array{0:bool,1:string}> Which mark, and what another process does.
      */
-    public function testAHandoverDuringTheCleaningKeepsItsMark(bool $dated): void
+    public static function meanwhile(): array
+    {
+        return [
+            'past its end, handed over again' => [true, 'again'],
+            'without a date, handed over again' => [false, 'again'],
+            'without a date, withdrawn'       => [false, 'withdrawn'],
+            'without a date, deleted'         => [false, 'deleted'],
+        ];
+    }
+
+    /**
+     * Another process does something right before the run writes.
+     *
+     * @dataProvider meanwhile
+     */
+    public function testWhatHappensDuringTheCleaningStands(bool $dated, string $what): void
     {
         $this->configure();
         $key = $this->plugin->settings->fingerprint();
@@ -267,32 +281,84 @@ final class RelayedMarkTest extends ReportTestCase
         $new = RelayedMark::of($this->now, $key, 'wp:' . $id . '.1');
         WpStub::$meta[$id][Meta::RELAYED] = $dated ? RelayedMark::of($this->now - self::MONTH - 1, $key, 'wp:' . $id)
             : $key . ' wp:' . $id;
-        $wp = new class (WpStub::$clock, $new) extends Platform {
-            /** @var string */
-            private $new;
-
-            public function __construct(callable $clock, string $new)
-            {
-                parent::__construct($clock);
-                $this->new = $new;
+        $ran = false;
+        $this->before(($dated ? 'DELETE ' : 'UPDATE ') . Meta::RELAYED, function () use ($id, $new, $what, &$ran): void {
+            $ran = true;
+            if ($what === 'again') {
+                WpStub::$meta[$id][Meta::RELAYED] = $new;
+            } elseif ($what === 'withdrawn') {
+                self::assertTrue($this->otherProcess()->consent->withdrawOne($id));
+            } else {
+                wp_delete_comment($id, true);
             }
+        });
 
-            public function setMeta(int $id, string $key, $value, string $old = ''): void
-            {
-                WpStub::$meta[$id][$key] = $this->new;
-                parent::setMeta($id, $key, $value, $old);
-            }
+        $this->clean();
 
-            public function deleteMeta(int $id, string $key, string $old = ''): void
-            {
-                WpStub::$meta[$id][$key] = $this->new;
-                parent::deleteMeta($id, $key, $old);
-            }
-        };
+        self::assertTrue($ran, 'the scenario');
+        self::assertSame($what === 'again' ? $new : null, $this->mark($id));
+        self::assertSame([], $this->plugin->log->entries(), 'nothing failed');
+    }
 
-        (new Retention($wp, $this->plugin->log))->run();
+    /** Values nobody can use are no reason to leave the marks behind them undated. */
+    public function testValuesThatNameNoTextGoAndHoldNothingBack(): void
+    {
+        $this->configure();
+        $garbage = ['', 'a:1:{i:0;i:1;}', 'garbage', '12 a', ' 12 a', '9999999999 a', str_repeat('9', 64), "\\' OR 1=1"];
+        for ($i = 0; $i < Retention::BATCH + 5; $i++) {
+            WpStub::$meta[WpStub::insertComment([])][Meta::RELAYED] = $garbage[$i % count($garbage)];
+        }
+        $id = WpStub::insertComment([]);
+        WpStub::$meta[$id][Meta::RELAYED] = $this->plugin->settings->fingerprint() . ' wp:' . $id;
 
-        self::assertSame($new, $this->mark($id));
+        $this->clean();
+        $this->clean();
+
+        self::assertSame([RelayedMark::of($this->now, $this->plugin->settings->fingerprint(), 'wp:' . $id)],
+            array_column(WpStub::$meta, Meta::RELAYED));
+    }
+
+    /** The clock was wrong when the text left: the mark does not wait for that moment. */
+    public function testAMarkDatedFarAheadGoesThirtyDaysAfterTheRunThatFindsIt(): void
+    {
+        $this->configure();
+        $key = $this->plugin->settings->fingerprint();
+        [$far, $near] = [WpStub::insertComment([]), WpStub::insertComment([])];
+        WpStub::$meta[$far][Meta::RELAYED] = RelayedMark::of($this->now + 400 * 86400, $key, 'wp:' . $far);
+        WpStub::$meta[$near][Meta::RELAYED] = $before = RelayedMark::of($this->now + 60, $key, 'wp:' . $near);
+
+        $this->clean();
+        self::assertSame(RelayedMark::of($this->now, $key, 'wp:' . $far), $this->mark($far));
+        self::assertSame($before, $this->mark($near), 'another server\'s clock');
+
+        $this->now += self::MONTH + 1;
+        $this->clean();
+        self::assertNull($this->mark($far));
+    }
+
+    /** A mark whose comment is gone has nobody else to remove it. */
+    public function testAMarkWithoutItsCommentGoesToo(): void
+    {
+        $this->configure();
+        WpStub::$meta[77][Meta::RELAYED] = RelayedMark::of($this->now, $this->plugin->settings->fingerprint(), 'wp:77');
+
+        $this->now += self::MONTH + 1;
+        $this->clean();
+
+        self::assertNull($this->mark(77));
+    }
+
+    public function testADatabaseThatDoesNotAnswerIsLoggedAndEndsTheRun(): void
+    {
+        $this->configure();
+        $id = WpStub::insertComment([]);
+        WpStub::$meta[$id][Meta::RELAYED] = $before = $this->plugin->settings->fingerprint() . ' wp:' . $id;
+        WpStub::$dbError = 'gone away';
+
+        $this->clean();
+
+        self::assertSame([Log::failureCode(Log::STEP_RETENTION)], array_column($this->plugin->log->entries(), 'code'));
+        self::assertSame($before, $this->mark($id));
     }
 
     /** Deactivated for longer than the period: the first run after the activation goes on. */
@@ -329,5 +395,106 @@ final class RelayedMarkTest extends ReportTestCase
         $this->clean();
 
         self::assertSame($before, WpStub::$meta[$id]);
+    }
+
+    /**
+     * @return array<string,array{0:int,1:array<string,mixed>}> Answers that say the review does
+     *     not have the text.
+     */
+    public static function notThere(): array
+    {
+        return [
+            'refused'                 => [403, ['blad' => ['kod' => 'profil_niedozwolony', 'komunikat' => 'odmowa']]],
+            'the pool is spent'       => [429, ['blad' => ['kod' => 'limit_zgloszen_klucza', 'komunikat' => 'odmowa']]],
+            'the review did not take it' => [200, ['zliczone' => true, 'przekazanie' => 'odrzucone']],
+        ];
+    }
+
+    /**
+     * Two decisions about one comment wait, and two runs send them at once, within a second:
+     * the refusal of the first says nothing about the second.
+     *
+     * @dataProvider notThere
+     */
+    public function testARefusedHandoverLeavesTheMarkOfAnotherRun(int $status, array $body): void
+    {
+        $this->configure(['report_consent' => true]);
+        $id = $this->restored('Komentarz z dwiema decyzjami.');
+        $this->decideAgain($id);
+        self::assertCount(2, $this->waiting(), 'the scenario');
+        self::counted('przekazane');
+        WpStub::answer($status, $body);
+        $this->during(ReportSender::REPORT_PATH, function (): void {
+            $this->otherProcess()->reportSender->run();
+        });
+
+        $this->runReports();
+
+        self::assertCount(2, self::textsSent(), 'the scenario: each run sent one');
+        self::assertTrue($this->offered($id));
+        self::assertTrue($this->plugin->consent->withdrawOne($id));
+        self::assertSame(['wp:' . $id], array_column($this->open(), 'item'));
+    }
+
+    /**
+     * @return array<string,array{0:string,1:int,2:array<string,mixed>}> What another process
+     *     does during the request, and the answer.
+     */
+    public static function goneMeanwhile(): array
+    {
+        $cases = [];
+        foreach (self::notThere() as $answer => [$status, $body]) {
+            foreach (['deleted', 'withdrawn'] as $what) {
+                $cases[$what . ', ' . $answer] = [$what, $status, $body];
+            }
+        }
+        return $cases;
+    }
+
+    /**
+     * An earlier text is at the review, and a later request is refused; meanwhile the comment is
+     * deleted for good, or a moderator withdraws the text.
+     *
+     * @dataProvider goneMeanwhile
+     */
+    public function testARefusedHandoverBringsBackNoMarkThatIsGone(string $what, int $status, array $body): void
+    {
+        $id = $this->relay();
+        $this->decideAgain($id);
+        WpStub::answer($status, $body);
+        $this->during(ReportSender::REPORT_PATH, function () use ($id, $what): void {
+            if ($what === 'deleted') {
+                wp_delete_comment($id, true);
+            } else {
+                self::assertTrue($this->otherProcess()->consent->withdrawOne($id));
+            }
+        });
+
+        $this->runReports();
+
+        self::assertCount(1, self::textsSent(), 'the scenario');
+        self::assertNull($this->mark($id));
+    }
+
+    /** The comment was deleted before the request: nobody could withdraw its text by the mark. */
+    public function testAReportOfADeletedCommentWritesNoMark(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $id = $this->restored('Komentarz usunięty przed wysłaniem zgłoszenia.');
+        wp_delete_comment($id, true);
+        self::counted('przekazane');
+
+        $this->runReports();
+
+        self::assertCount(1, self::textsSent(), 'the scenario');
+        self::assertNull($this->mark($id));
+        self::assertNotSame([], $this->plugin->reports->relayed(), 'the key\'s record still covers it');
+    }
+
+    /** A moderator changes their mind and back: one more report of the same comment waits. */
+    private function decideAgain(int $id): void
+    {
+        wp_set_comment_status($id, 'hold');
+        wp_set_comment_status($id, 'approve');
     }
 }

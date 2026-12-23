@@ -488,7 +488,7 @@ function wp_cache_delete($key, $group = '')
 
 /**
  * As core, as far as the plugin asks `$wpdb` itself: the options table read and written past
- * the caches, a write answering how many rows it changed. Values are compared and stored
+ * the caches, and the comment meta (one row a comment and key; orphans included), a write answering how many rows it changed. Values are compared and stored
  * serialized, as in the table. Every statement passes the `query` filter first, as in core: a
  * test changes the table there, between two statements of the plugin, as another process
  * would, or throws.
@@ -497,6 +497,9 @@ final class WpStubDb
 {
     /** @var string */
     public $options = 'wp_options';
+
+    /** @var string */
+    public $commentmeta = 'wp_commentmeta';
 
     /** @var string */
     public $last_error = '';
@@ -530,6 +533,9 @@ final class WpStubDb
     /** @return array<int,array<string,string>> */
     public function get_results($query, $output = OBJECT)
     {
+        if (strpos($query, $this->commentmeta) !== false) {
+            return $this->marks($query);
+        }
         $this->expect($query, 'SELECT option_name, option_value FROM wp_options WHERE option_name LIKE %s ORDER BY option_id');
         [$like] = $this->args;
         $this->statement('SELECT ' . $like);
@@ -541,6 +547,46 @@ final class WpStubDb
             }
         }
         return $rows;
+    }
+
+    /** @return array<int,array<string,string>> */
+    private function marks($query): array
+    {
+        $this->expect($query, 'SELECT comment_id, meta_value FROM wp_commentmeta WHERE meta_key = %s'
+            . ' AND (meta_value NOT REGEXP %s OR CAST(meta_value AS SIGNED) < %d OR CAST(meta_value AS SIGNED) > %d)'
+            . ' ORDER BY meta_id LIMIT %d');
+        [$key, $pattern, $before, $after, $limit] = $this->args;
+        $this->statement('SELECT ' . $key);
+        $rows = [];
+        foreach ($this->last_error === '' ? WpStub::$meta : [] as $id => $values) {
+            $value = $values[$key] ?? null;
+            if ($value !== null && (preg_match('/' . $pattern . '/', $value) !== 1 || (int)$value < $before || (int)$value > $after)) {
+                $rows[] = ['comment_id' => (string)$id, 'meta_value' => $value];
+            }
+        }
+        return array_slice($rows, 0, $limit);
+    }
+
+    /**
+     * An `UPDATE` (a new value) or a `DELETE` (null) of one comment's meta.
+     *
+     * @return int|false
+     */
+    private function writeMeta(string $what, array $where, ?string $value)
+    {
+        ['comment_id' => $id, 'meta_key' => $key, 'meta_value' => $old] = $where;
+        $this->statement($what . ' ' . $key);
+        if ($this->last_error !== '') {
+            return false;
+        }
+        if ((WpStub::$meta[$id][$key] ?? null) !== $old || $value === $old) {
+            return 0;
+        }
+        unset(WpStub::$meta[$id][$key]);
+        if ($value !== null) {
+            WpStub::$meta[$id][$key] = $value;
+        }
+        return 1;
     }
 
     /** @return int|false */
@@ -560,6 +606,9 @@ final class WpStubDb
     /** @return int|false */
     public function update($table, $data, $where)
     {
+        if ($table === $this->commentmeta) {
+            return $this->writeMeta('UPDATE', $where, $data['meta_value']);
+        }
         $name = $where['option_name'];
         $this->statement('UPDATE ' . $name);
         if (!$this->holds($where) || $data['option_value'] === (string)maybe_serialize(WpStub::$options[$name])) {
@@ -572,6 +621,9 @@ final class WpStubDb
     /** @return int|false */
     public function delete($table, $where)
     {
+        if ($table === $this->commentmeta) {
+            return $this->writeMeta('DELETE', $where, null);
+        }
         $this->statement('DELETE ' . $where['option_name']);
         if (!$this->holds($where)) {
             return 0;
@@ -711,9 +763,9 @@ function get_comment($comment = null, $output = OBJECT)
 }
 
 /**
- * The subset of `WP_Comment_Query` the plugin uses: status, one meta pair (`=`, `<`, `>=`,
- * `NOT REGEXP`, its pattern trimmed as in core), user or e-mail, a `comment_date_gmt` lower
- * bound, ids, objects or a count, a limit, the order by id (descending unless `ASC`, as in core).
+ * The subset of `WP_Comment_Query` the plugin uses: status, one meta pair (`=`, `<`, `>=`),
+ * user or e-mail, a `comment_date_gmt` lower bound, ids, objects or a count, a limit, the
+ * order by id (descending unless `ASC`, as in core).
  */
 function get_comments($args = [])
 {
@@ -736,8 +788,7 @@ function get_comments($args = [])
                 $left = $numeric ? (int)$meta : $meta;
                 $right = $numeric ? (int)$args['meta_value'] : (string)$args['meta_value'];
                 if (($compare === '=' && $left !== $right) || ($compare === '<' && !($left < $right))
-                    || ($compare === '>=' && !($left >= $right))
-                    || ($compare === 'NOT REGEXP' && preg_match('/' . trim($right) . '/', $left) === 1)) {
+                    || ($compare === '>=' && !($left >= $right))) {
                     continue;
                 }
             }
@@ -785,8 +836,7 @@ function get_comment_meta($id, $key = '', $single = false)
 /**
  * As core's `update_metadata`: the `update_comment_metadata` short-circuit (a test returns
  * `false` there for a write the database refuses), then `false` also when the stored value
- * already is the new one, since nothing was written. With a previous value, only a row that
- * holds it is written.
+ * already is the new one, since nothing was written.
  */
 function update_comment_meta($id, $key, $value, $prev = '')
 {
@@ -796,8 +846,7 @@ function update_comment_meta($id, $key, $value, $prev = '')
     if ($check !== null) {
         return (bool)$check;
     }
-    $stored = WpStub::$meta[(int)$id][$key] ?? null;
-    if ($stored === $value || ($stored !== null && (string)$prev !== '' && $stored !== (string)$prev)) {
+    if ((WpStub::$meta[(int)$id][$key] ?? null) === $value) {
         return false;
     }
     WpStub::$meta[(int)$id][$key] = $value;
@@ -806,9 +855,6 @@ function update_comment_meta($id, $key, $value, $prev = '')
 
 function delete_comment_meta($id, $key, $value = '')
 {
-    if ((string)$value !== '' && (WpStub::$meta[(int)$id][$key] ?? null) !== wp_unslash($value)) {
-        return false;
-    }
     unset(WpStub::$meta[(int)$id][$key]);
     return true;
 }

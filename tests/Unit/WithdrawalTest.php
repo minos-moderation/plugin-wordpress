@@ -179,25 +179,177 @@ final class WithdrawalTest extends ReportTestCase
         self::assertCount(1, $this->open());
     }
 
-    /** The one end without a `200`: no key can ever send it. */
-    public function testAWithdrawalOfAKeyTheGatewayDoesNotKnowIsForgottenAfterThirtyDays(): void
+    /** Shared rule R6: it ends on a `brak_klucza` that comes once the thirty days have passed. */
+    public function testAWithdrawalOfAKeyTheGatewayDoesNotKnowEndsLoudlyAfterThirtyDays(): void
     {
         $this->relay();
         $this->save(['report_consent' => false]);
         self::refusal(401, 'brak_klucza');
         $this->runReports();
         self::assertStringContainsString('nie rozpoznaje klucza API', $this->notices());
+        self::assertStringContainsString('Kod: brak_klucza', $this->notices());
 
-        $this->now += Retention::DAYS * 86400;
+        $this->now += Retention::DAYS * 86400 - 1;
         self::refusal(401, 'brak_klucza');
         $this->runReports();
         self::assertCount(1, $this->open());
 
+        $this->now += 7200;
+        foreach ([[503, 'magazyn_niedostepny'], [502, 'wycofanie_nieudane']] as [$status, $code]) {
+            self::refusal($status, $code);
+            $this->runReports();
+            self::assertCount(1, $this->open(), "after a {$code} a 200 may still come");
+            self::assertStringContainsString('Kod: ' . $code, $this->notices());
+            $this->now += 7200;
+        }
+
+        self::refusal(401, 'brak_klucza');
+        $this->runReports();
+        self::assertSame([], $this->plugin->reports->withdrawals());
+        self::assertSame([], $this->plugin->reports->relayed());
+        self::assertContains(Log::WITHDRAWAL_DROPPED, array_column($this->plugin->log->entries(), 'code'));
+        $notices = $this->notices();
+        self::assertStringContainsString('bez potwierdzenia bramy', $notices);
+        self::assertStringContainsString('Kod: brak_klucza', $notices);
+        self::assertStringNotContainsString(self::KEY, $notices);
+    }
+
+    /** Shared rule R6: the pause of a failed report, not the hourly one of a refusal. */
+    public function testAnUnknownKeyIsAskedForAgainAfterThePauseOfAFailedReport(): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        foreach ([[null, 60], [null, 120], [7, 7]] as [$wait, $pause]) {
+            self::refusal(401, 'brak_klucza', $wait);
+            $this->runReports();
+            self::assertSame($this->now + $pause, $this->open()[0]['retry_at']);
+            $this->now += $pause;
+        }
+    }
+
+    /**
+     * Shared rule R6: every withdrawal that fails is told with its code.
+     *
+     * @dataProvider unconfirmed
+     */
+    public function testAWithdrawalThatFailsIsToldOnEveryAdminScreen(?int $status, string $code, ?int $wait): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        self::assertSame('', $this->notices(), 'nothing failed yet');
+        $status === null ? WpStub::networkFailure() : self::refusal($status, $code, $wait);
+
+        $this->runReports();
+
+        $logged = array_column($this->plugin->log->entries(), 'code');
+        self::assertCount(1, $logged);
+        self::assertStringContainsString((string)$logged[0], $this->notices());
+        self::assertStringContainsString('notice-error', $this->notices());
+    }
+
+    /**
+     * Shared rule R6: for the old key a replacement is a leaving, with the consent on too. The
+     * withdrawal waits for that key thirty days, and is told.
+     */
+    public function testAKeyReplacedOutsideTheFormIsALeavingForTheOldOne(): void
+    {
+        $other = 'wgb2b_inny_klucz_00000000000000000';
+        $this->relay();
+        WpStub::$options[Settings::KEY_OPTION] = $other;
+
+        $this->runReports();
+        self::assertSame([Settings::fingerprintOf(self::KEY)], array_column($this->open(), 'key'));
+        self::assertSame([], WpStub::$requests);
+        self::assertStringContainsString('Przywróć poprzedni klucz', $this->notices());
+        self::assertStringContainsString('Kod: ' . Log::WITHDRAWAL_WAITS_FOR_KEY, $this->notices());
+        $this->runReports();
+        self::assertSame([Log::WITHDRAWAL_WAITS_FOR_KEY], array_column($this->plugin->log->entries(), 'code'), 'logged once');
+
+        $this->now += Retention::DAYS * 86400 - 1;
+        $this->runReports();
+        self::assertCount(1, $this->open());
         $this->now++;
         $this->runReports();
         self::assertSame([], $this->plugin->reports->withdrawals());
         self::assertSame([], $this->plugin->reports->relayed());
         self::assertContains(Log::WITHDRAWAL_DROPPED, array_column($this->plugin->log->entries(), 'code'));
+        self::assertStringContainsString('bez potwierdzenia bramy', $this->notices());
+    }
+
+    /** The old withdrawal goes on to the end of the thirty days its key's refusal began. */
+    public function testAWithdrawalOfARefusedKeyThatWasReplacedKeepsItsEnd(): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        self::refusal(401, 'brak_klucza');
+        $this->runReports();
+        $this->now += 10 * 86400;
+        WpStub::$options[Settings::KEY_OPTION] = 'wgb2b_inny_klucz_00000000000000000';
+        $this->runReports();
+        self::assertStringNotContainsString('możesz zmienić', $this->notices(), 'it is changed already');
+
+        $this->now += (Retention::DAYS - 10) * 86400 - 1;
+        $this->runReports();
+        self::assertCount(1, $this->open());
+        $this->now++;
+        $this->runReports();
+        self::assertSame([], $this->open());
+        self::assertStringContainsString('Kod: brak_klucza', $this->notices());
+    }
+
+    /** The key is back, so its count ends, and its withdrawal goes out under it. */
+    public function testAKeyThatIsBackSendsItsWithdrawal(): void
+    {
+        $this->relay();
+        WpStub::$options[Settings::KEY_OPTION] = 'wgb2b_inny_klucz_00000000000000000';
+        $this->runReports();
+        $this->now += (Retention::DAYS + 1) * 86400;
+        WpStub::$options[Settings::KEY_OPTION] = self::KEY;
+        self::withdrawn();
+
+        $this->runReports();
+
+        self::assertSame([self::ALL], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame(self::KEY, WpStub::$requests[0]['args']['headers']['X-Gateway-Key']);
+        self::assertSame([], $this->plugin->reports->relayed());
+    }
+
+    /**
+     * Shared rules A8, R6: that a key relayed a text is known until its withdrawal is confirmed,
+     * and a confirmed withdrawal of one text does not end it.
+     */
+    public function testTheRecordOfARelayedTextOutlivesTheThirtyDaysAndASingleWithdrawal(): void
+    {
+        $id = $this->relay();
+        self::assertTrue($this->plugin->consent->withdrawOne($id));
+        self::withdrawn();
+        $this->runReports();
+        self::assertSame([], $this->open(), 'the scenario: the single one is confirmed');
+
+        $this->now += 3 * Retention::DAYS * 86400;
+        $this->runReports();
+
+        self::assertSame([$this->plugin->settings->fingerprint()], array_keys($this->plugin->reports->relayed()));
+    }
+
+    /** From the first `brak_klucza` on, whatever comes later; the old withdrawal goes on. */
+    public function testAKeyRefusedOnceMayBeReplacedAlsoAfterAnotherAnswer(): void
+    {
+        $other = 'wgb2b_inny_klucz_00000000000000000';
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        self::refusal(401, 'brak_klucza');
+        $this->runReports();
+        $this->now += 60;
+        self::refusal(503, 'magazyn_niedostepny');
+        $this->runReports();
+        self::assertCount(2, WpStub::$requests, 'the scenario');
+
+        self::assertSame($other, $this->page()->sanitizeKey($other));
+
+        WpStub::$options[Settings::KEY_OPTION] = $other;
+        $this->runReports();
+        self::assertContains(Settings::fingerprintOf(self::KEY), array_column($this->open(), 'key'));
     }
 
     /** The administrator has thirty days from the first such answer to see the notice. */
@@ -211,11 +363,13 @@ final class WithdrawalTest extends ReportTestCase
         self::refusal(401, 'brak_klucza');
         $this->runReports();
         $this->now += 300;
+        self::refusal(401, 'brak_klucza');
         $this->runReports();
         self::assertCount(1, $this->open(), 'refused a moment ago');
         self::assertStringContainsString('nie rozpoznaje klucza API', $this->notices());
 
         $this->now += Retention::DAYS * 86400;
+        self::refusal(401, 'brak_klucza');
         $this->runReports();
         self::assertSame([], $this->plugin->reports->withdrawals());
     }
@@ -455,6 +609,23 @@ final class WithdrawalTest extends ReportTestCase
         self::assertSame([], $this->plugin->reports->withdrawals());
     }
 
+    /** Shared rule R6: a withdrawal that is not stored is told to the moderator who asked. */
+    public function testAWithdrawalOfOneCommentThatIsNotStoredIsToldAtOnce(): void
+    {
+        $id = $this->relay();
+        add_filter('query', static function ($query) {
+            if (strpos($query, 'INSERT ' . ReportQueue::WITHDRAWAL_PREFIX) === 0) {
+                throw new \RuntimeException('baza');
+            }
+            return $query;
+        });
+
+        self::assertSame('wp_die', $this->clickAction($id, true));
+
+        self::assertSame([], $this->open());
+        self::assertNotNull($this->field($id, Meta::RELAYED), 'the action stays in the list');
+    }
+
     /** Shared rule R7: only the key a text left under can withdraw it. */
     public function testTheKeyIsNotReplacedUntilItsTextsAreWithdrawn(): void
     {
@@ -502,7 +673,7 @@ final class WithdrawalTest extends ReportTestCase
         $this->runReports();
         self::assertSame($other, $this->page()->sanitizeKey($other), 'the scenario: the refusal released the key');
 
-        $this->now += 60;
+        $this->now += 30;
         $this->save(['report_consent' => true]);
         $this->restored('Komentarz przekazany po odmowie.');
         self::counted('przekazane');

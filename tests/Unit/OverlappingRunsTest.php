@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Minos\WordPress\Tests\Unit;
 
+use Minos\WordPress\Platform;
 use Minos\WordPress\ReportQueue;
 use Minos\WordPress\ReportSender;
 use Minos\WordPress\Settings;
@@ -237,6 +238,7 @@ final class OverlappingRunsTest extends ReportTestCase
         self::counted('przekazane');
         self::withdrawn();
         $this->during(ReportSender::WITHDRAWAL_PATH, function (): void {
+            $this->now++;
             WpStub::$options[Settings::OPTION]['report_consent'] = true;
             $this->plugin->reports->add(901, 0, 1, ['item' => 'wp:901', 'wersja' => '', 'from' => 'zablokowane',
                 'category' => '', 'to' => 'bezpieczne', 'profile' => 'forum_adult', 'text' => 'Nowy tekst.']);
@@ -337,19 +339,22 @@ final class OverlappingRunsTest extends ReportTestCase
         self::assertCount(2, self::sentTo(ReportSender::REPORT_PATH));
     }
 
-    /** Review of plugin-mybb#21, finding 3. */
-    public function testAKeyReplacedDuringARunIsTheOneTheNextTextLeavesUnder(): void
+    /** Shared rule R5: a run is for the key it began with; the next one sends the rest. */
+    public function testAKeyReplacedDuringARunEndsItAndTheNextOneSendsUnderTheNewKey(): void
     {
         $this->labelsThenText();
         self::counted();
-        self::counted('przekazane');
         $this->during(ReportSender::REPORT_PATH, static function (): void {
             WpStub::$staleOptions[Settings::KEY_OPTION] = self::KEY;
             WpStub::$options[Settings::KEY_OPTION] = self::OTHER_KEY;
         });
 
         $this->runReports();
+        self::assertCount(1, self::sentTo(ReportSender::REPORT_PATH));
+        self::assertSame([], self::textsSent());
 
+        self::counted('przekazane');
+        $this->runReports();
         self::assertCount(1, self::textsSent());
         self::assertSame(self::OTHER_KEY, end(WpStub::$requests)['args']['headers']['X-Gateway-Key']);
         self::assertSame([Settings::fingerprintOf(self::OTHER_KEY)], array_keys($this->plugin->reports->relayed()));
@@ -378,6 +383,161 @@ final class OverlappingRunsTest extends ReportTestCase
         $this->runReports();
         self::assertCount(1, self::textsSent());
         self::assertSame(self::OTHER_KEY, WpStub::$requests[0]['args']['headers']['X-Gateway-Key']);
+    }
+
+    /**
+     * Shared rules R3, R5: what may happen right after a report was taken.
+     *
+     * @return array<string,array{0:string,1:bool}> The change, and whether the report has a text.
+     */
+    public static function reasonsToStop(): array
+    {
+        $cases = [];
+        foreach (['the key is replaced', 'moderation is switched off', 'the plugin is leaving'] as $change) {
+            $cases[$change . ', labels only'] = [$change, false];
+            $cases[$change . ', with a text'] = [$change, true];
+        }
+        return $cases;
+    }
+
+    /**
+     * The key, the switch and the deactivation are read again once the report is taken, for a
+     * report of labels only too; the report is given back as it was.
+     *
+     * @dataProvider reasonsToStop
+     */
+    public function testWhatChangesOnceAReportIsTakenStopsItsRequest(string $change, bool $text): void
+    {
+        $this->configure(['report_consent' => $text]);
+        $this->restored();
+        $name = $this->reportName();
+        $before = WpStub::$options[$name];
+        // After the last look at them before the write that takes the report.
+        $this->before('UPDATE ' . $name, static function () use ($change): void {
+            WpStub::$staleOptions[Settings::KEY_OPTION] = self::KEY;
+            WpStub::$staleOptions[Settings::OPTION] = WpStub::$options[Settings::OPTION];
+            if ($change === 'the key is replaced') {
+                WpStub::$options[Settings::KEY_OPTION] = self::OTHER_KEY;
+            } elseif ($change === 'moderation is switched off') {
+                WpStub::$options[Settings::OPTION]['enabled'] = false;
+            } else {
+                (new Settings(new Platform(WpStub::$clock)))->setLeaving(true);
+            }
+        });
+
+        $this->runReports();
+
+        self::assertSame([], WpStub::$requests);
+        self::assertSame([], $this->plugin->reports->relayed());
+        $after = WpStub::$options[$name];
+        self::assertSame([0, 0, false], [$after['started'], $after['attempts'], $after['text_out']]);
+        self::assertSame($change === 'the plugin is leaving' ? '' : $before['text'], $after['text'], 'leaving deletes the text');
+    }
+
+    /** Shared rule R5 for a withdrawal: never under a key that is not the forum's any more. */
+    public function testAKeyReplacedOnceAWithdrawalIsTakenStopsItsRequest(): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        $name = array_keys($this->plugin->reports->withdrawals())[0];
+        $this->before('UPDATE ' . $name, static function (): void {
+            WpStub::$staleOptions[Settings::KEY_OPTION] = self::KEY;
+            WpStub::$options[Settings::KEY_OPTION] = self::OTHER_KEY;
+        });
+
+        $this->runReports();
+
+        self::assertSame(self::OTHER_KEY, WpStub::$options[Settings::KEY_OPTION], 'the scenario ran');
+        self::assertSame([], WpStub::$requests);
+        self::assertSame(0, $this->open()[0]['started'], 'given back');
+    }
+
+    /** The same rule between two withdrawals of one run. */
+    public function testAKeyReplacedDuringAWithdrawalLeavesTheNewKeysOwnToTheNextRun(): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        $this->during(ReportSender::WITHDRAWAL_PATH, function (): void {
+            WpStub::$staleOptions[Settings::KEY_OPTION] = self::KEY;
+            WpStub::$options[Settings::KEY_OPTION] = self::OTHER_KEY;
+        });
+        // A text left under the other key once, so its withdrawal waits for it.
+        $this->plugin->reports->markRelayed(Settings::fingerprintOf(self::OTHER_KEY), 'minos_test');
+        $this->plugin->reports->settleRelayed(Settings::fingerprintOf(self::OTHER_KEY), 'minos_test', true);
+        self::withdrawn();
+        self::withdrawn();
+
+        $this->runReports();
+        self::assertSame([self::KEY], $this->keysUsed());
+
+        $this->runReports();
+        self::assertSame([self::KEY, self::OTHER_KEY], $this->keysUsed());
+    }
+
+    /** @return array<int,string> The key of every request, in order. */
+    private function keysUsed(): array
+    {
+        return array_map(static function (array $request): string {
+            return $request['args']['headers']['X-Gateway-Key'];
+        }, WpStub::$requests);
+    }
+
+    /**
+     * How the request of a report ends after the withdrawal was sent.
+     *
+     * @return array<string,array{0:int|null,1:string}>
+     */
+    public static function endsOfAReport(): array
+    {
+        return ['no answer' => [null, ''], 'a failure' => [502, 'przekazanie_nieudane'], 'a refusal' => [403, 'nie_ta_powierzchnia']];
+    }
+
+    /**
+     * Shared rule R6: a withdrawal confirmed while a text was on its way is asked for again
+     * however that request ended.
+     *
+     * @dataProvider endsOfAReport
+     */
+    public function testAWithdrawalIsSentAgainHoweverTheReportEnded(?int $status, string $code): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $status === null ? WpStub::networkFailure() : self::refusal($status, $code);
+        $this->during(ReportSender::REPORT_PATH, function (): void {
+            $this->save(['report_consent' => false]);
+            $name = array_keys($this->plugin->reports->withdrawals())[0];
+            WpStub::$options[$name] = ['open' => false, 'closed_at' => $this->now] + WpStub::$options[$name];
+        });
+
+        $this->runReports();
+        self::assertCount(1, self::textsSent(), 'the scenario');
+
+        // The same run or the next one sends it: once more, and that one covers the text.
+        self::withdrawn();
+        $this->now += 60;
+        $this->runReports();
+        self::assertContains(['wszystkie' => true], self::sentTo(ReportSender::WITHDRAWAL_PATH));
+        self::assertSame([], $this->plugin->reports->relayed());
+    }
+
+    /** The answer to a withdrawal that was on its way when the report ended does not end it. */
+    public function testAReportThatEndsDuringAWithdrawalIsCoveredByAnother(): void
+    {
+        $this->configure(['report_consent' => true]);
+        $this->restored();
+        $this->during(ReportSender::REPORT_PATH, function (): void {
+            $this->save(['report_consent' => false]);
+            $name = array_keys($this->plugin->reports->withdrawals())[0];
+            WpStub::$options[$name] = ['started' => $this->now, 'asked' => 'w drodze'] + WpStub::$options[$name];
+        });
+        self::counted('przekazane');
+        self::withdrawn();
+
+        $this->runReports();
+
+        $asked = array_column($this->plugin->reports->withdrawals(), 'asked');
+        self::assertCount(1, $asked);
+        self::assertNotSame('w drodze', $asked[0]);
     }
 
     /** Shared rule F3: moderation switched off during a run ends it. */

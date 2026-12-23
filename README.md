@@ -314,10 +314,13 @@ widzi komunikat z kodem. Przy wyłączonej moderacji zgłoszenia czekają (też 
 **Cofnięcie zgody.** Wyłączenie ustawienia usuwa teksty z czekających zgłoszeń i wysyła do
 bramy wycofanie wszystkich przekazanych tekstów (przez WP-Cron, zwykle w kilka minut). Wtyczka
 ponawia je — także przy wyłączonej moderacji — aż brama je potwierdzi; strona ustawień
-pokazuje, że czeka. Gdy brama je odrzuci (np. zły klucz), administrator widzi komunikat,
-a wtyczka próbuje dalej co godzinę. Jedyny wyjątek: wycofanie, na które brama odpowiada, że nie
-zna klucza (`401`, `brak_klucza`), jest zapominane 30 dni po pierwszej takiej odpowiedzi, bo
-żaden klucz go już nie wyśle; do tego czasu administrator widzi komunikat w panelu. Zgoda
+pokazuje, że czeka. O każdym nieudanym wycofaniu administrator widzi komunikat w panelu,
+z kodem i z tym, co zostało do zrobienia; gdy brama je odrzuci, wtyczka próbuje dalej co
+godzinę. Wycofanie kończy się bez potwierdzenia tylko wtedy, gdy nie ma już czym go wysłać:
+gdy brama odpowiada, że nie zna klucza (`401`, `brak_klucza`), jeszcze 30 dni po pierwszej
+takiej odpowiedzi, albo 30 dni po tym, jak wtyczka zauważyła podmianę klucza poza stroną
+ustawień. Mówi o tym komunikat i wpis `wycofanie_porzucone` w dzienniku, a teksty zostają
+u recenzentów do końca ich okresu przechowywania, chyba że operator usunie je ręcznie. Zgoda
 wyłączona inaczej niż na stronie ustawień (np. przez przywrócenie kopii bazy) działa tak samo:
 wycofanie wysyła najbliższy przebieg WP-Cron.
 Tekst **jednego** komentarza moderator wycofa odnośnikiem „Minos: wycofaj tekst ze
@@ -330,8 +333,9 @@ zostają wtedy u recenzentów do końca ich okresu przechowywania. Dlatego stron
 przyjmie nowego klucza, dopóki teksty przekazane pod obecnym nie są wycofane (chyba że brama
 sama odpowiedziała na wycofanie, że obecnego klucza nie zna). Tekst, którego brama nie
 przekazała dalej, klucza nie blokuje, a taki, na który nie było odpowiedzi — blokuje, bo mógł
-dotrzeć. Klucz podmieniony poza stroną ustawień
-zostawia wycofanie czekające na poprzedni klucz; komunikat w panelu mówi, co zrobić.
+dotrzeć. Klucz podmieniony poza stroną ustawień oznacza wycofanie wszystkiego, co przekazano
+pod poprzednim, także przy włączonej zgodzie: czeka ono na poprzedni klucz najwyżej 30 dni,
+a komunikat w panelu mówi, co zrobić.
 
 ## Informacja pod formularzem (RODO)
 

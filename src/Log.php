@@ -37,7 +37,8 @@ final class Log
 
     /**
      * The option with what the administrator is told about the reports of wrong verdicts: the
-     * last refusal and when the review last refused a text (not autoloaded).
+     * last refusal, when the review last refused a text, and the last withdrawal that ended
+     * without a confirmation (not autoloaded).
      */
     public const REPORTING_OPTION = 'minos_moderation_reporting';
 
@@ -98,12 +99,14 @@ final class Log
     public const STEP_WITHDRAWAL = 'wycofanie';
 
     /**
-     * The plugin's own codes: no answer came; a withdrawal no key can send was forgotten; the
-     * plugin was deactivated and the withdrawal of texts it relayed was not confirmed.
+     * The plugin's own codes: no answer came; a withdrawal ended without a confirmation; the
+     * plugin was deactivated and the withdrawal of texts it relayed was not confirmed; a
+     * withdrawal waits for a key that is no longer the forum's.
      */
     public const NO_ANSWER = 'brak_odpowiedzi';
     public const WITHDRAWAL_DROPPED = 'wycofanie_porzucone';
     public const WITHDRAWAL_UNCONFIRMED = 'wycofanie_niepotwierdzone';
+    public const WITHDRAWAL_WAITS_FOR_KEY = 'wycofanie_czeka_na_klucz';
 
     /** The prefix of {@see failureCode}. */
     private const FAILURE_PREFIX = 'wyjatek_';
@@ -233,6 +236,29 @@ final class Log
     public function textLost(): void
     {
         $this->saveReporting(['text_lost' => $this->wp->now()]);
+    }
+
+    /**
+     * Records that a withdrawal ended without the gateway's confirmation (shared rule R6), for
+     * the admin notice.
+     *
+     * @param string $code Why.
+     * @return void
+     */
+    public function withdrawalEnded(string $code): void
+    {
+        $this->saveReporting(['withdrawal' => ['time' => $this->wp->now(), 'code' => self::safeCode($code)]]);
+    }
+
+    /**
+     * The last withdrawal that ended without a confirmation, while it is worth telling.
+     *
+     * @return array{time:int,code:string|null}|null When and why, or null.
+     */
+    public function lastWithdrawalEnded(): ?array
+    {
+        $ended = $this->reporting()['withdrawal'] ?? null;
+        return is_array($ended) && $this->isRecent((int)($ended['time'] ?? 0)) ? $ended : null;
     }
 
     /**

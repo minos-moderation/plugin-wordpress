@@ -22,16 +22,18 @@ defined('ABSPATH') || exit;
  * - anything else is a configuration error: logged by its code, told to the administrator,
  *   never sent again.
  *
- * A withdrawal is kept until the gateway confirms it: the same retries, and an hourly one
- * after a refusal, which the administrator is told about. It goes out only under the key it is
- * for. One narrow end without a `200`: a withdrawal the gateway refused because it does not
- * know the key (`401 brak_klucza`) is forgotten {@see Retention::DAYS} days after the first
- * such refusal, because no key can ever send it.
+ * A withdrawal is kept until the gateway confirms it: the same retries (also after
+ * `401 brak_klucza`), and an hourly one after any other refusal; the administrator is told of
+ * each that fails. It goes out only under the key it is for. Two ends without a `200`, both
+ * told and logged: a `401 brak_klucza` that comes {@see Retention::DAYS} days or more after the
+ * first one, and that long after the plugin found that another key took the place of the one
+ * the withdrawal is for.
  *
  * A run may take minutes, so nothing it read at its start counts: right before each request
  * its row is taken in one conditional write ({@see ReportQueue::claimReport}), and the switch,
- * the key and the consent are read again. The age of a request on its way counts from that
- * moment, not from the start of the run.
+ * the key and the consent are read again. A run is for the key it began with: when that one
+ * was replaced, it gives the row back and stops. The age of a request on its way counts from
+ * that moment, not from the start of the run.
  */
 final class ReportSender
 {
@@ -108,29 +110,32 @@ final class ReportSender
      */
     public function run(): void
     {
-        $this->forgetOld();
-        $this->withdrawWithoutConsent();
-        $this->sendWithdrawals();
+        $this->settings->refresh();
+        $key = $this->settings->fingerprint();
+        $this->withdrawWhatIsLeft($key);
+        $this->forgetOld($key);
+        $this->sendWithdrawals(null, $key);
         $this->textSent = false;
-        $this->sendReports();
+        $this->sendReports($key);
         if ($this->textSent) {
             // One asked for while a text was on its way waited for it, and maybe nothing else
             // will send it: the plugin may have been deactivated meanwhile.
-            $this->sendWithdrawals();
+            $this->sendWithdrawals(null, $key);
         }
     }
 
     /**
      * Forgets what is {@see Retention::DAYS} days old (shared rule A8), also while switched
-     * off. A row that fails is left to the next run and stops no other (F6).
+     * off. A row that fails is left to the next run and stops no other (F6). The record that a
+     * key relayed a text has no such age: it stays until a withdrawal under that key is
+     * confirmed or ends (R6).
      *
+     * @param string $current The fingerprint of the forum's key.
      * @return void
      */
-    private function forgetOld(): void
+    private function forgetOld(string $current): void
     {
         $cutoff = $this->wp->now() - Retention::DAYS * 86400;
-        $this->settings->refresh();
-        $current = $this->settings->fingerprint();
         $this->each([$this->queue, 'reports'], function (string $name, array $report) use ($cutoff): void {
             if ((int)($report['created'] ?? 0) < $cutoff && !$this->queue->inFlight($report)) {
                 $this->queue->remove($name);
@@ -145,34 +150,82 @@ final class ReportSender
                 // No text is left under a key that is no longer set: nothing to withdraw, and
                 // nothing that could ever send it.
                 $this->queue->removeUnchanged($name, $row);
-            } elseif (ReportQueue::isHopeless($row) && (int)$row['refused_at'] < $cutoff) {
-                $seen = $this->queue->relayedUnder((string)$row['key']);
-                if (!$this->queue->removeUnchanged($name, $row)) {
-                    return;
-                }
-                $this->log->record(0, 401, Log::WITHDRAWAL_DROPPED);
-                if (($row['scope'] ?? '') === ReportQueue::ALL && $seen !== null
-                    && ReportQueue::lastLeft($seen) <= (int)$row['refused_at']) {
-                    $this->queue->forgetRelayed((string)$row['key'], $seen);
-                }
+            } else {
+                $this->withoutItsKey($name, $row, ($row['key'] ?? '') !== $current, $cutoff);
             }
         });
+    }
+
+    /**
+     * An open withdrawal whose key another one replaced (outside the settings form, or after
+     * the gateway said that it does not know it): logs it and records since when, for no other
+     * key can send it. It ends {@see Retention::DAYS} days on, or that long after the gateway's
+     * first `brak_klucza` when that was its last answer. A key that is back ends the count.
+     *
+     * @param string              $name     Its option.
+     * @param array<string,mixed> $row      The withdrawal.
+     * @param bool                $replaced Whether its key is not the forum's now.
+     * @param int                 $cutoff   The moment {@see Retention::DAYS} days ago.
+     * @return void
+     */
+    private function withoutItsKey(string $name, array $row, bool $replaced, int $cutoff): void
+    {
+        $since = (int)($row['replaced_at'] ?? 0);
+        $hopeless = ReportQueue::isHopeless($row);
+        if ($replaced !== ($since > 0)) {
+            $this->queue->change($name, function (array $now) use ($replaced): array {
+                return ['replaced_at' => $replaced ? $this->wp->now() : 0] + $now;
+            });
+            if ($replaced) {
+                $this->log->record(0, null, Log::WITHDRAWAL_WAITS_FOR_KEY);
+            }
+        } elseif ($replaced && $hopeless && (int)$row['refused_at'] <= $cutoff) {
+            $this->endUnconfirmed($name, $row, (int)$row['refused_at'], 401, ReportQueue::UNKNOWN_KEY);
+        } elseif ($replaced && $since <= $cutoff) {
+            $this->endUnconfirmed($name, $row, $since, null, Log::WITHDRAWAL_WAITS_FOR_KEY);
+        }
+    }
+
+    /**
+     * Ends a withdrawal the gateway never confirmed, loudly: the texts stay with the review
+     * until its own retention ends (shared rule R6). A text that left after the count began
+     * keeps the key's record.
+     *
+     * @param string              $name  Its option.
+     * @param array<string,mixed> $row   The withdrawal as it was read; one asked for again
+     *     meanwhile stays.
+     * @param int                 $since When its thirty days began.
+     * @param int|null            $http  The status of the last answer, or null.
+     * @param string              $code  Why it ends.
+     * @return void
+     */
+    private function endUnconfirmed(string $name, array $row, int $since, ?int $http, string $code): void
+    {
+        $seen = $this->queue->relayedUnder((string)$row['key']);
+        if (!$this->queue->removeUnchanged($name, $row)) {
+            return;
+        }
+        $this->log->record(0, $http, Log::WITHDRAWAL_DROPPED);
+        $this->log->withdrawalEnded($code);
+        if (($row['scope'] ?? '') === ReportQueue::ALL && $seen !== null && ReportQueue::lastLeft($seen) <= $since) {
+            $this->queue->forgetRelayed((string)$row['key'], $seen);
+        }
     }
 
     /**
      * While the consent is off, every key a text left under has a withdrawal of everything on
      * its way, and no report holds a text: also when the consent went off without the settings
      * form, whose hook queues it ({@see Consent}) - a restored backup, an import, a change made
-     * while the plugin was deactivated (shared rule R6).
+     * while the plugin was deactivated (shared rule R6). With the consent on, so does a key
+     * that is no longer the forum's: for it the change was a leaving.
      *
+     * @param string $current The fingerprint of the forum's key.
      * @return void
      */
-    private function withdrawWithoutConsent(): void
+    private function withdrawWhatIsLeft(string $current): void
     {
         try {
-            if ($this->settings->consentNow()) {
-                return;
-            }
+            $consent = $this->settings->consentNow();
             $asked = [];
             foreach ($this->queue->withdrawals() as $row) {
                 if (($row['open'] ?? false) === true && ($row['scope'] ?? '') === ReportQueue::ALL) {
@@ -180,9 +233,13 @@ final class ReportSender
                 }
             }
             foreach (array_keys(array_diff_key($this->queue->relayed(), $asked)) as $key) {
-                $this->queue->withdraw(ReportQueue::ALL, '', (string)$key);
+                if (!$consent || (string)$key !== $current) {
+                    $this->queue->withdraw(ReportQueue::ALL, '', (string)$key);
+                }
             }
-            $this->queue->dropTexts(null);
+            if (!$consent) {
+                $this->queue->dropTexts(null);
+            }
         } catch (\Throwable $e) {
             $this->log->failure(Log::STEP_WITHDRAWAL, 0);
         }
@@ -220,10 +277,16 @@ final class ReportSender
      *     later run: one request, even while a report with a text is on its way, that ends by
      *     this moment (unix seconds). A confirmation does not cover that text, so
      *     the withdrawal then stays open. Null for a run of WP-Cron.
+     * @param string|null $runKey The fingerprint of the key the run began with, or null for the
+     *     one set now.
      * @return void
      */
-    public function sendWithdrawals(?int $until = null): void
+    public function sendWithdrawals(?int $until = null, ?string $runKey = null): void
     {
+        if ($runKey === null) {
+            $this->settings->refresh();
+            $runKey = $this->settings->fingerprint();
+        }
         $open = [ReportQueue::ALL => [], ReportQueue::ONE => []];
         try {
             foreach ($this->queue->withdrawals() as $name => $row) {
@@ -241,7 +304,7 @@ final class ReportSender
                 return;
             }
             try {
-                $end = $this->sendWithdrawal($name, $until);
+                $end = $this->sendWithdrawal($name, $until, $runKey);
             } catch (\Throwable $e) {
                 // Kept: a later run sends it again.
                 $this->log->failure(Log::STEP_WITHDRAWAL, 0);
@@ -257,15 +320,19 @@ final class ReportSender
     /**
      * Sends one withdrawal and records the answer.
      *
-     * @param string   $name  Its option.
-     * @param int|null $until As {@see sendWithdrawals}.
+     * @param string   $name   Its option.
+     * @param int|null $until  As {@see sendWithdrawals}.
+     * @param string   $runKey The fingerprint of the key the run began with.
      * @return string {@see DONE}, {@see WAIT}, {@see REFUSED} or {@see SKIPPED}.
      */
-    private function sendWithdrawal(string $name, ?int $until): string
+    private function sendWithdrawal(string $name, ?int $until, string $runKey): string
     {
         $this->settings->refresh();
         $apiKey = $this->settings->apiKey();
         $key = Settings::fingerprintOf($apiKey);
+        if ($key !== $runKey) {
+            return self::WAIT; // the next run is for the new key
+        }
         $timeout = $until === null ? self::TIMEOUT_S : min(self::TIMEOUT_S, $until - $this->wp->now());
         if ($timeout < 1) {
             return self::WAIT;
@@ -284,6 +351,11 @@ final class ReportSender
         $row = $this->queue->claimWithdrawal($name);
         if ($row === null) {
             return self::SKIPPED;
+        }
+        $this->settings->refresh();
+        if ($this->settings->apiKey() !== $apiKey) {
+            $this->answered($name, $row, []);
+            return self::WAIT;
         }
         $all = ($row['scope'] ?? '') === ReportQueue::ALL;
         $answer = $this->post(self::WITHDRAWAL_PATH, $apiKey, $all ? ['wszystkie' => true] : ['id' => (string)$row['item']],
@@ -306,15 +378,20 @@ final class ReportSender
             return self::DONE;
         }
         $wait = self::retryable($answer['status']) || $answer['status'] === 200;
+        $unknownKey = $answer['status'] === 401 && $answer['code'] === ReportQueue::UNKNOWN_KEY;
         if ($answer['code'] !== ($row['code'] ?? '')) {
             // Once for each new reason: an hourly repeat would push everything else out.
             $this->log->record(0, $answer['status'], $answer['code']);
         }
         $attempts = (int)($row['attempts'] ?? 0) + 1;
-        $pause = $wait ? $answer['wait'] ?? Submission::backoff($attempts) : Submission::MAX_BACKOFF_S;
+        $pause = $wait || $unknownKey ? $answer['wait'] ?? Submission::backoff($attempts) : Submission::MAX_BACKOFF_S;
         $refusedAt = (int)($row['refused_at'] ?? 0);
-        if ($refusedAt === 0 && $answer['status'] === 401 && $answer['code'] === ReportQueue::UNKNOWN_KEY) {
+        if ($refusedAt === 0 && $unknownKey) {
             $refusedAt = $this->wp->now();
+        }
+        if ($unknownKey && $refusedAt <= $this->wp->now() - Retention::DAYS * 86400) {
+            $this->endUnconfirmed($name, $row, $refusedAt, 401, ReportQueue::UNKNOWN_KEY);
+            return self::REFUSED;
         }
         $this->answered($name, $row, ['attempts' => $attempts, 'retry_at' => $this->wp->now() + $pause,
             'http' => $answer['status'], 'code' => $answer['code'], 'refused_at' => $refusedAt]);
@@ -340,11 +417,12 @@ final class ReportSender
 
     /**
      * Sends the reports that are due, until one answer asks to wait, moderation is switched
-     * off or the plugin is being deactivated.
+     * off, the plugin is being deactivated or the key is replaced.
      *
+     * @param string $runKey The fingerprint of the key the run began with.
      * @return void
      */
-    private function sendReports(): void
+    private function sendReports(string $runKey): void
     {
         $sent = 0;
         try {
@@ -359,9 +437,7 @@ final class ReportSender
             }
             $report = null;
             try {
-                // An administrator may have switched it off, or changed the key, meanwhile.
-                $this->settings->refresh();
-                if (!$this->settings->isActive() || $this->settings->leaving()) {
+                if ($this->mustStop($runKey)) {
                     return;
                 }
                 $report = $this->queue->claimReport($name);
@@ -369,7 +445,7 @@ final class ReportSender
                     continue; // not due, taken by another run, or gone
                 }
                 $sent++;
-                if ($this->sendReport($name, $report) === self::WAIT) {
+                if ($this->sendReport($name, $report, $runKey) === self::WAIT) {
                     return;
                 }
             } catch (\Throwable $e) {
@@ -380,6 +456,20 @@ final class ReportSender
     }
 
     /**
+     * Whether this run may send no further report (shared rules R3, R5): as the database says
+     * now, moderation is off, the plugin is being deactivated or deleted, or the key is another
+     * than the one the run began with.
+     *
+     * @param string $runKey The fingerprint of the key the run began with.
+     * @return bool The answer.
+     */
+    private function mustStop(string $runKey): bool
+    {
+        $this->settings->refresh();
+        return !$this->settings->isActive() || $this->settings->fingerprint() !== $runKey || $this->settings->leaving();
+    }
+
+    /**
      * Sends one report and records the answer.
      *
      * The order guards the consent. The report is taken and marked as on its way with its text
@@ -387,13 +477,16 @@ final class ReportSender
      * the report's text read, from the database: a consent withdrawn before that moment is seen
      * here, one withdrawn after it is sent after this request. The key works the same way: once
      * the text is recorded under it the settings form keeps it, and one replaced just before is
-     * seen here, so a text never leaves under a key that can no longer withdraw it.
+     * seen here, so a text never leaves under a key that can no longer withdraw it. That last
+     * look at the key, the switch and the deactivation is taken for every report, right before
+     * its request; when it says stop, the report is given back as it was.
      *
      * @param string              $name   Its option.
      * @param array<string,mixed> $report The report, taken by this run.
+     * @param string              $runKey The fingerprint of the key the run began with.
      * @return string {@see DONE}, {@see WAIT} or {@see REFUSED}.
      */
-    private function sendReport(string $name, array $report): string
+    private function sendReport(string $name, array $report, string $runKey): string
     {
         $commentId = (int)$report['comment'];
         $item = (string)$report['item'];
@@ -412,17 +505,20 @@ final class ReportSender
                 $this->finished($name, $report, ['text' => '', 'text_out' => false]);
             } else {
                 $this->queue->markRelayed($key, $name);
-                $this->settings->refresh();
-                if ($this->settings->apiKey() !== $apiKey) {
-                    $this->queue->settleRelayed($key, $name, false);
-                    $this->finished($name, $report, ['started' => 0, 'text_out' => false]);
-                    return self::WAIT; // the next run sends it under the new key
-                }
-                $this->textSent = true;
-                $relayedBefore = $this->wp->meta($commentId, Meta::RELAYED);
-                if ($this->wp->comment($commentId) !== null) {
-                    $this->wp->setMeta($commentId, Meta::RELAYED, $key . ' ' . $item);
-                }
+            }
+        }
+        if ($key !== $runKey || $this->mustStop($runKey)) {
+            if ($text !== '') {
+                $this->queue->settleRelayed($key, $name, false);
+            }
+            $this->finished($name, $report, ['started' => 0, 'text_out' => false, 'attempts' => (int)$report['attempts'] - 1]);
+            return self::WAIT;
+        }
+        if ($text !== '') {
+            $this->textSent = true;
+            $relayedBefore = $this->wp->meta($commentId, Meta::RELAYED);
+            if ($this->wp->comment($commentId) !== null) {
+                $this->wp->setMeta($commentId, Meta::RELAYED, $key . ' ' . $item);
             }
         }
         $answer = $this->post(self::REPORT_PATH, $apiKey, self::body($report, $text), self::TIMEOUT_S,
@@ -476,7 +572,8 @@ final class ReportSender
     /**
      * Records whether a text that was sent is at the review. It is unless the gateway itself
      * says otherwise: it checks a report before it relays the text, so its own `4xx` relayed
-     * nothing, while no answer, a `5xx` or a proxy's page may hide that it did.
+     * nothing, while no answer, a `5xx` or a proxy's page may hide that it did. However the
+     * request ended, a withdrawal that was sent before it did is sent again (shared rule R6).
      *
      * @param string              $name          The report's option.
      * @param array<string,mixed> $report        The report.
@@ -489,11 +586,11 @@ final class ReportSender
     private function recordText(string $name, array $report, array $answer, string $key, string $relayedBefore): void
     {
         $commentId = (int)$report['comment'];
+        $this->queue->askAgainSince((string)$report['item'], $key, (int)$report['started']);
         $refused = $answer['own'] && $answer['status'] >= 400 && $answer['status'] < 500;
         $dropped = $answer['status'] === 200 && in_array($answer['data']['przekazanie'] ?? null, self::NOT_RELAYED, true);
         if (!$refused && !$dropped) {
             $this->queue->settleRelayed($key, $name, true);
-            $this->queue->reopenWithdrawnSince((string)$report['item'], $key, (int)$report['started']);
             return;
         }
         $this->queue->settleRelayed($key, $name, false);

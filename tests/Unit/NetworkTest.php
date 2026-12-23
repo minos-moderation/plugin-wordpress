@@ -47,6 +47,33 @@ final class NetworkTest extends ReportTestCase
         self::assertSame([1, []], [WpStub::$site, WpStub::$switched], 'back in the site it began in');
     }
 
+    /** Shared rule R7: the runs of every site end before the first withdrawal is sent. */
+    public function testNoSiteHasARunScheduledWhileARemovalAsksTheGateway(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        $sites = [1, 2];
+        foreach ($sites as $site) {
+            switch_to_blog($site);
+            $this->plugin->reportSender->ensureScheduled();
+            restore_current_blog();
+        }
+        $scheduled = [];
+        add_filter('pre_http_request', static function ($answer) use ($sites, &$scheduled) {
+            foreach ($sites as $site) {
+                switch_to_blog($site);
+                $scheduled[] = wp_next_scheduled(ReportSender::HOOK);
+                restore_current_blog();
+            }
+            return $answer;
+        });
+        self::withdrawn();
+        self::withdrawn();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([false, false, false, false], $scheduled);
+    }
+
     public function testASiteWhoseWithdrawalIsNotConfirmedIsNamedToTheNetworksAdministrator(): void
     {
         $this->sites([1 => 1, 2 => 1, 3 => 1]);

@@ -39,5 +39,25 @@
         ]
       }
     ]
+  },
+  "enabledPlugins": {
+    "hallmark@hallmark": true,
+    "impeccable@impeccable": true
+  },
+  "extraKnownMarketplaces": {
+    "hallmark": {
+      "source": {
+        "source": "github",
+        "repo": "nutlope/hallmark",
+        "ref": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92"
+      }
+    },
+    "impeccable": {
+      "source": {
+        "source": "github",
+        "repo": "pbakaus/impeccable",
+        "ref": "skill-v4.13.19"
+      }
+    }
   }
 }

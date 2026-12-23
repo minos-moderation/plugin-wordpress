@@ -298,6 +298,9 @@ final class FailureIsolationTest extends PluginTestCase
         $this->threeComments(['failure_mode' => Settings::FAIL_CLOSED]);
         $this->now += Settings::DEFAULT_TIMEOUT_MIN * 60;
         do_action(Sweeper::HOOK);
+        // A moderator's own hold: the verdict no longer applies, only its cue is told.
+        wp_set_comment_status($this->ids[1], 'approve');
+        wp_set_comment_status($this->ids[1], 'hold');
         WpStub::$events = [];
         $this->breakFor('schedule_event', function ($event): bool {
             return is_object($event) && $event->hook === Outcome::HOOK_NOTIFY && $event->args === [$this->ids[1]];
@@ -310,6 +313,36 @@ final class FailureIsolationTest extends PluginTestCase
         self::assertSame(200, $this->deliver(self::verdict($this->ids[1], 'zablokowane', ['wsparcie' => true])));
         self::assertSame(['0', '1'], [$this->field($this->ids[1], 'comment_approved'), $this->field($this->ids[1], Meta::SUPPORT)]);
         self::assertSame([[$this->ids[1]]], array_column(self::events(Outcome::HOOK_NOTIFY), 'args'));
+    }
+
+    /**
+     * Shared rules A6, F10: a verdict that comes after the failure mode held the comment, and
+     * fails half-way, is finished by the gateway's next delivery, like one in time.
+     *
+     * @dataProvider lateVerdictsThatFail
+     */
+    public function testALateVerdictOnAHeldCommentThatFailsIsFinishedByTheRedelivery(string $qualification, string $broken, string $approved): void
+    {
+        $this->threeComments(['failure_mode' => Settings::FAIL_CLOSED, 'blocked_mode' => Settings::BLOCKED_SPAM]);
+        $this->now += Settings::DEFAULT_TIMEOUT_MIN * 60;
+        do_action(Sweeper::HOOK);
+        $this->breakFor('transition_comment_status', function ($new, $old, $comment) use ($broken): bool {
+            return $new === $broken && is_object($comment) && (int)$comment->comment_ID === $this->ids[1];
+        });
+
+        self::assertSame(500, $this->deliver(self::verdict($this->ids[1], $qualification)));
+        self::assertSame(200, $this->deliver(self::verdict($this->ids[1], $qualification)));
+
+        self::assertSame([$approved, $qualification], [$this->field($this->ids[1], 'comment_approved'), $this->field($this->ids[1], Meta::STATUS)]);
+        self::assertNull($this->field($this->ids[1], Meta::AUTO_HELD));
+        self::assertNull($this->field($this->ids[1], Meta::AUTO_PUBLISHED));
+        $this->assertLoggedOnce(Log::STEP_VERDICT);
+    }
+
+    /** @return array<string,array{0:string,1:string,2:string}> The verdict, the change that fails, the end. */
+    public static function lateVerdictsThatFail(): array
+    {
+        return ['published' => ['bezpieczne', 'approved', '1'], 'marked as spam' => ['zablokowane', 'spam', 'spam']];
     }
 
     public function testAMaskedWriteThatFailsBeforeTheUpdateIsDoneByTheRedelivery(): void
@@ -575,6 +608,7 @@ final class FailureIsolationTest extends PluginTestCase
         $this->threeComments(['failure_mode' => Settings::FAIL_CLOSED]);
         $this->now += Settings::DEFAULT_TIMEOUT_MIN * 60;
         do_action(Sweeper::HOOK);
+        wp_set_comment_status($this->ids[1], 'approve');
         $this->refuseMeta($this->ids[1], Meta::SUPPORT);
 
         self::assertSame(500, $this->deliver(self::verdict($this->ids[1], 'zablokowane', ['wsparcie' => true])));

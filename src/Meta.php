@@ -64,8 +64,7 @@ final class Meta
 
     /**
      * `1` when the support cue came with a verdict the plugin no longer applied: a person
-     * had decided on the comment, its text had changed since it was sent, or the failure
-     * mode had settled it (shared rule A7: the cue is a signal whatever happened, and the
+     * had decided on the comment, or its text had changed since it was sent (shared rule A7: the cue is a signal whatever happened, and the
      * comment's status stays as it was). Shown with the cue in the "Minos" column.
      */
     public const SUPPORT_AFTER_DECISION = '_minos_wsparcie_po_decyzji';
@@ -99,6 +98,14 @@ final class Meta
      * decision stands. An edit sends the comment again, held.
      */
     public const AUTO_PUBLISHED = '_minos_auto_published';
+
+    /**
+     * `1` while a comment stands held by the failure mode because no verdict came in time, and
+     * nobody changed its status since: a verdict that arrives later is still applied to it
+     * (shared rule A6). A person's status change removes it, as it does {@see AUTO_PUBLISHED};
+     * an edit sends the comment again.
+     */
+    public const AUTO_HELD = '_minos_auto_held';
 
     /**
      * When the comment was settled (unix seconds): its verdict, or the failure mode. Thirty
@@ -138,7 +145,7 @@ final class Meta
     public const ALL = [
         self::STATUS, self::WAITING, self::HELD_AT, self::REVISION, self::SUBMITTED_AT, self::WP_APPROVED, self::RETRY_AT,
         self::ATTEMPTS, self::ORIGINAL, self::MASKED, self::SUPPORT, self::SUPPORT_AFTER_DECISION, self::CATEGORIES,
-        self::ERROR, self::SENT_CHARS, self::SENT_HASH, self::CUT, self::AUTO_PUBLISHED, self::TIMED_OUT,
+        self::ERROR, self::SENT_CHARS, self::SENT_HASH, self::CUT, self::AUTO_PUBLISHED, self::AUTO_HELD, self::TIMED_OUT,
         self::DECIDED_AT, self::SENT_PROFILE, self::VERSION, self::MODERATOR_LABEL, self::REPORTED, self::RELAYED,
     ];
 

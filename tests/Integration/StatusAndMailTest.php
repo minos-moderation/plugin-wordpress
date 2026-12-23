@@ -175,8 +175,8 @@ final class StatusAndMailTest extends IntegrationTestCase
 
     /**
      * Shared rule A7 on the real WordPress, with the mock's own deliveries: after the
-     * timeout held three comments, a moderator approves two of them; then the gateway's
-     * late verdicts come, one of them with `wsparcie` and delivered twice. The approved
+     * timeout held three comments, a moderator approves two of them, and approves and holds
+     * the third; then the gateway's late verdicts come, one of them with `wsparcie` and delivered twice. The approved
      * comment with the cue stays published and carries the cue once, with its note; the
      * one without the cue gets nothing; the held one with the cue stays held, and its
      * moderator's e-mail names the cue and the note.
@@ -196,6 +196,8 @@ final class StatusAndMailTest extends IntegrationTestCase
         }
         self::assertTrue(wp_set_comment_status($approved, 'approve'));
         self::assertTrue(wp_set_comment_status($plain, 'approve'));
+        self::assertTrue(wp_set_comment_status($held, 'approve'));
+        self::assertTrue(wp_set_comment_status($held, 'hold'));
         wp_unschedule_hook(Outcome::HOOK_NOTIFY); // WP-Cron sent the timeout's e-mails
         reset_phpmailer_instance();
 
@@ -215,7 +217,7 @@ final class StatusAndMailTest extends IntegrationTestCase
         self::assertSame(['1', null, null], [self::row($plain)['comment_approved'], self::stored($plain, Meta::SUPPORT),
             self::stored($plain, Meta::SUPPORT_AFTER_DECISION)], 'without wsparcie no signal');
         self::assertSame(['0', Meta::UNASSESSED, '1'], [self::row($held)['comment_approved'], self::stored($held, Meta::STATUS),
-            self::stored($held, Meta::SUPPORT)], 'a late safe verdict publishes nothing');
+            self::stored($held, Meta::SUPPORT)], 'the moderator\'s own hold stands');
         self::assertSame([[$held]], array_column(self::events(Outcome::HOOK_NOTIFY), 'args'),
             'an e-mail only about the comment that is held');
         self::assertSame([], self::mails(), 'the webhook answers without sending e-mail');
@@ -258,6 +260,98 @@ final class StatusAndMailTest extends IntegrationTestCase
 
         self::assertSame(200, $this->serveSigned(self::verdict($id, 'zablokowane')));
         self::assertSame(['0', 'zablokowane'], [self::row($id)['comment_approved'], self::stored($id, Meta::STATUS)]);
+    }
+
+    /**
+     * Shared rule A6: a late verdict applies to the comments the failure mode held, but not to
+     * one a moderator trashed and restored, nor to one they approved and held again.
+     */
+    public function testALateVerdictPublishesACommentTheFailureModeHeldAndNobodyTouched(): void
+    {
+        $this->startGateway(['failure_mode' => Settings::FAIL_CLOSED]);
+        $ids = [];
+        foreach (['Komentarz, którego nikt nie ruszał.', 'Komentarz przywrócony z kosza.', 'Komentarz zatwierdzony i wstrzymany.'] as $text) {
+            $ids[] = $id = $this->post($text);
+            self::age($id, 21 * 60);
+        }
+        do_action(Sweeper::HOOK);
+        foreach ($ids as $id) {
+            self::assertSame(['0', Meta::UNASSESSED], [self::row($id)['comment_approved'], self::stored($id, Meta::STATUS)], 'the scenario');
+        }
+        wp_set_current_user(self::factory()->user->create(['role' => 'administrator']));
+        wp_trash_comment($ids[1]);
+        wp_untrash_comment($ids[1]);
+        wp_set_comment_status($ids[2], 'approve');
+        wp_set_comment_status($ids[2], 'hold');
+        wp_set_current_user(0);
+
+        foreach ($ids as $id) {
+            self::assertSame(200, $this->serveSigned(self::verdict($id, 'bezpieczne')));
+        }
+
+        self::assertSame([['1', 'bezpieczne'], ['0', Meta::UNASSESSED], ['0', Meta::UNASSESSED]], array_map(static function (int $id): array {
+            return [self::row($id)['comment_approved'], self::stored($id, Meta::STATUS)];
+        }, $ids));
+    }
+
+    /** An edit after a fail-open publication waits for its own verdict: core tells its status change twice. */
+    /**
+     * How a moderator's REST request finds the comment, and whether it changes the text.
+     *
+     * @return array<string,array{0:string,1:bool,2:bool}>
+     */
+    public static function holdsOverRest(): array
+    {
+        return [
+            'it still waits'                     => [Settings::FAIL_CLOSED, false, false],
+            'the timeout held it'                => [Settings::FAIL_CLOSED, true, false],
+            'the timeout held it, with an edit'  => [Settings::FAIL_CLOSED, true, true],
+            'the timeout published it, with an edit' => [Settings::FAIL_OPEN, true, true],
+        ];
+    }
+
+    /**
+     * `status: hold` over the REST API stands against a verdict that comes later, also where
+     * WordPress changes no row and announces nothing.
+     *
+     * @dataProvider holdsOverRest
+     */
+    public function testAModeratorsHoldOverTheRestApiStands(string $mode, bool $timedOut, bool $edit): void
+    {
+        $this->startGateway(['failure_mode' => $mode]);
+        $id = $this->post('Komentarz testowy, który ktoś wstrzyma.');
+        if ($timedOut) {
+            self::age($id, 21 * 60);
+            do_action(Sweeper::HOOK);
+        }
+        self::assertSame($mode === Settings::FAIL_OPEN ? '1' : '0', self::row($id)['comment_approved'], 'the scenario');
+        wp_set_current_user(self::factory()->user->create(['role' => 'editor']));
+        $request = new \WP_REST_Request('PUT', '/wp/v2/comments/' . $id);
+        $request->set_body_params(['status' => 'hold'] + ($edit ? ['content' => 'Tekst zmieniony przez moderatora.'] : []));
+
+        $response = rest_get_server()->dispatch($request);
+
+        self::assertSame(200, $response->get_status(), (string)wp_json_encode($response->get_data()));
+        $revision = (int)self::stored($id, Meta::REVISION);
+        self::assertSame($edit ? 1 : 0, $revision, 'the scenario: a changed text is the next revision');
+        self::assertSame(200, $this->serveSigned(['id' => 'wp:' . $id . ($revision > 0 ? '.' . $revision : '')]
+            + self::verdict($id, 'bezpieczne')));
+        self::assertSame(['0', Meta::UNASSESSED], [self::row($id)['comment_approved'], self::stored($id, Meta::STATUS)]);
+    }
+
+    public function testAnEditAfterAFailOpenPublicationIsHeldUntilItsOwnVerdict(): void
+    {
+        $this->startGateway(['failure_mode' => Settings::FAIL_OPEN]);
+        $id = $this->post('Komentarz opublikowany bez werdyktu, potem zmieniony.');
+        self::age($id, 21 * 60);
+        do_action(Sweeper::HOOK);
+        self::assertSame('1', self::row($id)['comment_approved'], 'the scenario');
+
+        wp_update_comment(['comment_ID' => $id, 'comment_content' => 'Nowa treść komentarza.']);
+
+        self::assertSame(['0', Meta::PENDING], [self::row($id)['comment_approved'], self::stored($id, Meta::STATUS)]);
+        self::assertSame(200, $this->serveSigned(['id' => 'wp:' . $id . '.1'] + self::verdict($id, 'bezpieczne')));
+        self::assertSame('1', self::row($id)['comment_approved']);
     }
 
     public function testAnEditWithWpUpdateCommentSendsTheNextRevisionAndTheOldVerdictChangesNothing(): void

@@ -82,7 +82,7 @@ final class Plugin
         $this->log = new Log($wp);
         $this->outcome = new Outcome($wp, $this->settings, $this->log);
         $this->submission = new Submission($wp, $this->settings, $this->outcome, $this->log);
-        $this->receiver = new Receiver($wp, $this->settings, $this->outcome, $this->submission);
+        $this->receiver = new Receiver($wp, $this->settings, $this->outcome, $this->submission, $this->log);
         $this->sweeper = new Sweeper($wp, $this->submission, $this->outcome, $this->settings);
         $this->notice = new Notice($wp, $this->settings);
         $this->retention = new Retention($wp, $this->log);

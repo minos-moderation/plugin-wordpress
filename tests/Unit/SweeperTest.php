@@ -55,9 +55,7 @@ final class SweeperTest extends PluginTestCase
 
         self::assertSame(Meta::UNASSESSED, $this->field($id, Meta::STATUS));
         self::assertSame('0', $this->field($id, 'comment_approved'));
-        // A verdict that comes after the timeout finds nothing waiting.
-        self::assertSame(200, $this->deliver(self::verdict($id, 'bezpieczne')));
-        self::assertSame('0', $this->field($id, 'comment_approved'));
+        self::assertSame('1', $this->field($id, Meta::AUTO_HELD), 'a later verdict may still apply');
     }
 
     public function testTheTimeoutCountsFromTheGatewaysAcceptance(): void

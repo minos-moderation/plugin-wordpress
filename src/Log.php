@@ -37,9 +37,25 @@ final class Log
 
     /**
      * The option with what the administrator is told about the reports of wrong verdicts: the
-     * last refusal and when the review last refused a text (not autoloaded).
+     * last refusal, when the review last refused a text, and the last withdrawal that ended
+     * without a confirmation (not autoloaded).
      */
     public const REPORTING_OPTION = 'minos_moderation_reporting';
+
+    /**
+     * The option with the deliveries the webhook refused for their signature ({@see rejected};
+     * not autoloaded).
+     */
+    public const REJECTED_OPTION = 'minos_moderation_rejected';
+
+    /**
+     * Seconds between two writes about one reason of refusal: anyone can post to the webhook,
+     * so what they send must not decide how often the plugin writes.
+     */
+    public const REJECTED_EVERY_S = 60;
+
+    /** How long the administrator is told about refused deliveries. */
+    public const REJECTED_DAYS = 7;
 
     /** How long the administrator is told about a report the gateway refused, or a lost text. */
     public const REPORTING_DAYS = 30;
@@ -83,12 +99,14 @@ final class Log
     public const STEP_WITHDRAWAL = 'wycofanie';
 
     /**
-     * The plugin's own codes: no answer came; a withdrawal no key can send was forgotten; the
-     * plugin was deactivated and the withdrawal of texts it relayed was not confirmed.
+     * The plugin's own codes: no answer came; a withdrawal ended without a confirmation; the
+     * plugin was deactivated and the withdrawal of texts it relayed was not confirmed; a
+     * withdrawal waits for a key that is no longer the forum's.
      */
     public const NO_ANSWER = 'brak_odpowiedzi';
     public const WITHDRAWAL_DROPPED = 'wycofanie_porzucone';
     public const WITHDRAWAL_UNCONFIRMED = 'wycofanie_niepotwierdzone';
+    public const WITHDRAWAL_WAITS_FOR_KEY = 'wycofanie_czeka_na_klucz';
 
     /** The prefix of {@see failureCode}. */
     private const FAILURE_PREFIX = 'wyjatek_';
@@ -221,6 +239,29 @@ final class Log
     }
 
     /**
+     * Records that a withdrawal ended without the gateway's confirmation (shared rule R6), for
+     * the admin notice.
+     *
+     * @param string $code Why.
+     * @return void
+     */
+    public function withdrawalEnded(string $code): void
+    {
+        $this->saveReporting(['withdrawal' => ['time' => $this->wp->now(), 'code' => self::safeCode($code)]]);
+    }
+
+    /**
+     * The last withdrawal that ended without a confirmation, while it is worth telling.
+     *
+     * @return array{time:int,code:string|null}|null When and why, or null.
+     */
+    public function lastWithdrawalEnded(): ?array
+    {
+        $ended = $this->reporting()['withdrawal'] ?? null;
+        return is_array($ended) && $this->isRecent((int)($ended['time'] ?? 0)) ? $ended : null;
+    }
+
+    /**
      * The last report the gateway refused, while it is worth telling.
      *
      * @return array{time:int,http:int|null,code:string|null}|null The refusal, or null.
@@ -240,6 +281,69 @@ final class Log
     {
         $at = (int)($this->reporting()['text_lost'] ?? 0);
         return $this->isRecent($at) ? $at : null;
+    }
+
+    /**
+     * Counts a delivery the webhook refused for its signature: the reason, the moment and, for
+     * a clock that differs, by how much. Never the body, the header or the secret. One reason
+     * is written at most once in {@see REJECTED_EVERY_S}, by one conditional write, so the
+     * count is "at least", and the option holds three rows at the most.
+     *
+     * @param string $reason `Signature::MALFORMED`, `STALE` or `MISMATCH`.
+     * @param int    $skewS  For `STALE`: the seconds between the two clocks.
+     * @return void
+     * @throws \RuntimeException When the database refused.
+     */
+    public function rejected(string $reason, int $skewS = 0): void
+    {
+        $now = $this->wp->now();
+        $stored = $this->wp->storedOption(self::REJECTED_OPTION);
+        $all = is_array($stored) ? $stored : [];
+        $row = is_array($all[$reason] ?? null) ? $all[$reason] : [];
+        $last = (int)($row['last'] ?? 0);
+        if ($last <= $now && $last > $now - self::REJECTED_EVERY_S) {
+            return;
+        }
+        // Past the days it is told about, a count begins again.
+        $count = $last > $now - self::REJECTED_DAYS * 86400 ? (int)($row['count'] ?? 0) : 0;
+        $new = [$reason => ['count' => $count + 1, 'last' => $now, 'skew' => $skewS]] + $all;
+        if ($stored === null) {
+            $this->wp->insertOption(self::REJECTED_OPTION, $new);
+        } else {
+            $this->wp->swapOption(self::REJECTED_OPTION, $stored, $new);
+        }
+    }
+
+    /**
+     * Forgets the refused deliveries: one was accepted, so the secret and the clock are right,
+     * or the administrator changed the secret.
+     *
+     * @return void
+     */
+    public function clearRejected(): void
+    {
+        if ($this->wp->option(self::REJECTED_OPTION, null) !== null) {
+            $this->wp->deleteOption(self::REJECTED_OPTION);
+        }
+    }
+
+    /**
+     * The refused deliveries since the last accepted one, while they are worth telling.
+     *
+     * @return array<string,array{count:int,last:int,skew:int}> Reason → at least how many, when
+     *     the last one written came, and the difference of the clocks in seconds.
+     */
+    public function rejections(): array
+    {
+        $stored = $this->wp->option(self::REJECTED_OPTION, []);
+        $rejections = [];
+        foreach (is_array($stored) ? $stored : [] as $reason => $row) {
+            if (is_array($row) && (int)($row['last'] ?? 0) > $this->wp->now() - self::REJECTED_DAYS * 86400) {
+                $rejections[(string)$reason] = ['count' => (int)($row['count'] ?? 0), 'last' => (int)$row['last'],
+                    'skew' => (int)($row['skew'] ?? 0)];
+            }
+        }
+        return $rejections;
     }
 
     /**

@@ -18,9 +18,10 @@ defined('ABSPATH') || exit;
  * Otherwise the contract's receiving checklist, in order:
  * 1. the raw body, as the bytes arrived (`WP_REST_Request::get_body()` is `php://input`),
  *    never the re-encoded parameters;
- * 2. `X-Wergiliusz-Podpis` verified by the bundled `Signature::verify`, with a secret that
- *    passes the same check as saving it (`Settings::validSecret`) — `401` otherwise, and
- *    the gateway retries;
+ * 2. `X-Wergiliusz-Podpis` verified by the bundled `Signature::check`, with a secret that
+ *    passes the same check as saving it (`Settings::validSecret`) — `401` otherwise, without
+ *    the reason, and the gateway retries. The reason is counted for the administrator
+ *    ({@see Log::rejected}), without the body or the header;
  * 3. `WebhookPayload::parse` — `400` for a body that is not a payload; an id the verdict can
  *    no longer change (unknown, handled already — deliveries repeat —, decided by a person,
  *    or another revision than the comment's current one) gets `200` and nothing else but
@@ -59,18 +60,23 @@ final class Receiver
     /** @var Submission */
     private $submission;
 
+    /** @var Log */
+    private $log;
+
     /**
      * @param Platform   $wp         The WordPress adapter.
      * @param Settings   $settings   The settings.
      * @param Outcome    $outcome    What applies a verdict.
      * @param Submission $submission What sends an edited comment again.
+     * @param Log        $log        The administrator's log.
      */
-    public function __construct(Platform $wp, Settings $settings, Outcome $outcome, Submission $submission)
+    public function __construct(Platform $wp, Settings $settings, Outcome $outcome, Submission $submission, Log $log)
     {
         $this->wp = $wp;
         $this->settings = $settings;
         $this->outcome = $outcome;
         $this->submission = $submission;
+        $this->log = $log;
     }
 
     /**
@@ -99,8 +105,14 @@ final class Receiver
         $secret = $this->settings->webhookSecret();
         // The same check as saving the secret: one written straight into the option (too
         // short, empty, with spaces) authenticates nothing.
-        if (!Settings::validSecret($secret) || !is_string($header)
-            || !Signature::verify($secret, $header, $body, $this->wp->now())) {
+        if (!Settings::validSecret($secret)) {
+            return $this->wp->response(401);
+        }
+        $header = is_string($header) ? $header : '';
+        $now = $this->wp->now();
+        $reason = Signature::check($secret, $header, $body, $now);
+        $this->note($reason, $secret, $header, $body, $now);
+        if ($reason !== Signature::OK) {
             return $this->wp->response(401);
         }
         $payload = WebhookPayload::parse($body);
@@ -119,6 +131,63 @@ final class Receiver
             }
         }
         return $this->wp->response(200);
+    }
+
+    /**
+     * Records for the administrator what the signature's check said. An accepted delivery
+     * proves the secret and the clock, so it ends what was recorded. Whatever fails here
+     * changes no answer.
+     *
+     * A header that is only too old, or too new, says "the clock" only when its MAC is right:
+     * the gateway signed it. Any other may be anybody's.
+     *
+     * @param string $reason What `Signature::check` answered.
+     * @param string $secret The webhook secret.
+     * @param string $header The signature header.
+     * @param string $body   The raw body.
+     * @param int    $now    The moment of the check.
+     * @return void
+     */
+    private function note(string $reason, string $secret, string $header, string $body, int $now): void
+    {
+        try {
+            if ($reason === Signature::OK) {
+                $this->log->clearRejected();
+            } elseif ($reason !== Signature::STALE) {
+                $this->log->rejected($reason);
+            } elseif (Signature::check($secret, $header, $body, $now, PHP_INT_MAX) === Signature::OK) {
+                $this->log->rejected($reason, self::skew($secret, $header, $body, $now));
+            } else {
+                $this->log->rejected(Signature::MISMATCH);
+            }
+        } catch (\Throwable $e) {
+            // The database, or another plugin's hook: the count is lost, the answer stands.
+        }
+    }
+
+    /**
+     * The seconds between the signing moment and this server's clock: the smallest tolerance
+     * at which the signature holds. Asked of the client, which alone reads the header.
+     *
+     * @param string $secret The webhook secret.
+     * @param string $header A header whose MAC is right.
+     * @param string $body   The raw body.
+     * @param int    $now    This server's clock.
+     * @return int Seconds.
+     */
+    private static function skew(string $secret, string $header, string $body, int $now): int
+    {
+        $refused = Signature::DEFAULT_TOLERANCE_S;
+        $accepted = PHP_INT_MAX;
+        while ($accepted - $refused > 1) {
+            $middle = $refused + intdiv($accepted - $refused, 2);
+            if (Signature::check($secret, $header, $body, $now, $middle) === Signature::OK) {
+                $accepted = $middle;
+            } else {
+                $refused = $middle;
+            }
+        }
+        return $accepted;
     }
 
     /**

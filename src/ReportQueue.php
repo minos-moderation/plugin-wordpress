@@ -269,6 +269,8 @@ final class ReportQueue
                 'code'       => $open ? (string)($before['code'] ?? '') : '',
                 // The first time the gateway said it does not know the key ({@see keyIsLocked}).
                 'refused_at' => $open ? (int)($before['refused_at'] ?? 0) : 0,
+                // When the plugin found another key in this one's place; 0 while it is set.
+                'replaced_at' => $open ? (int)($before['replaced_at'] ?? 0) : 0,
                 'closed_at'  => 0,
             ];
         });
@@ -328,19 +330,21 @@ final class ReportQueue
     }
 
     /**
-     * Asks again for a withdrawal that was confirmed while a report with a text it covers was
-     * on its way: the text may have arrived after it (shared rule R6).
+     * Asks again for a withdrawal that was sent while a report with a text it covers was on its
+     * way: the text may have arrived after it (shared rule R6). One confirmed is opened again;
+     * one whose answer has not come yet gets a new number, so that answer does not end it.
      *
      * @param string $item  The report's item id.
      * @param string $key   The fingerprint of the key it went under.
      * @param int    $since When the report's request started.
      * @return void
      */
-    public function reopenWithdrawnSince(string $item, string $key, int $since): void
+    public function askAgainSince(string $item, string $key, int $since): void
     {
         foreach ([self::ALL, self::ONE] as $scope) {
             $row = $this->row(self::withdrawalName($scope, $item, $key));
-            if ($row !== null && ($row['open'] ?? false) !== true && (int)($row['created'] ?? 0) >= $since) {
+            if ($row !== null && (int)($row['created'] ?? 0) >= $since
+                && (($row['open'] ?? false) !== true || $this->inFlight($row))) {
                 $this->withdraw($scope, $item, $key);
             }
         }
@@ -449,9 +453,10 @@ final class ReportQueue
 
     /**
      * Whether a key must not be replaced: texts left under it and no withdrawal of them was
-     * confirmed, and only this key can withdraw them (shared rule R7). A key the gateway
-     * itself said it does not know (`401 brak_klucza` to the withdrawal) is not locked: it
-     * can withdraw nothing any more, unless a text left under it after that answer.
+     * confirmed, and only this key can withdraw them (shared rules R6, R7). From the first time
+     * the gateway itself said that it does not know the key (`401 brak_klucza` to the
+     * withdrawal) it is not locked, whatever came after: a forum with a revoked key must be
+     * able to enter a new one. A text that left under it later locks it again.
      *
      * @param string $key The key's fingerprint.
      * @return bool The answer.
@@ -463,8 +468,8 @@ final class ReportQueue
             return false;
         }
         $withdrawal = $this->row(self::withdrawalName(self::ALL, '', $key));
-        return !($withdrawal !== null && self::isHopeless($withdrawal)
-            && self::lastLeft($row) <= (int)$withdrawal['refused_at']);
+        return !($withdrawal !== null && ($withdrawal['open'] ?? false) === true
+            && (int)($withdrawal['refused_at'] ?? 0) > 0 && self::lastLeft($row) <= (int)$withdrawal['refused_at']);
     }
 
     /**
@@ -480,7 +485,7 @@ final class ReportQueue
     }
 
     /**
-     * Whether an open withdrawal can never be confirmed: the gateway does not know its key.
+     * Whether the last answer to an open withdrawal was that the gateway does not know its key.
      *
      * @param array<string,mixed> $withdrawal The withdrawal.
      * @return bool The answer.

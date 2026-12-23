@@ -47,6 +47,33 @@ final class NetworkTest extends ReportTestCase
         self::assertSame([1, []], [WpStub::$site, WpStub::$switched], 'back in the site it began in');
     }
 
+    /** Shared rule R7: the runs of every site end before the first withdrawal is sent. */
+    public function testNoSiteHasARunScheduledWhileARemovalAsksTheGateway(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        $sites = [1, 2];
+        foreach ($sites as $site) {
+            switch_to_blog($site);
+            $this->plugin->reportSender->ensureScheduled();
+            restore_current_blog();
+        }
+        $scheduled = [];
+        add_filter('pre_http_request', static function ($answer) use ($sites, &$scheduled) {
+            foreach ($sites as $site) {
+                switch_to_blog($site);
+                $scheduled[] = wp_next_scheduled(ReportSender::HOOK);
+                restore_current_blog();
+            }
+            return $answer;
+        });
+        self::withdrawn();
+        self::withdrawn();
+
+        Uninstaller::run($this->plugin->wp);
+
+        self::assertSame([false, false, false, false], $scheduled);
+    }
+
     public function testASiteWhoseWithdrawalIsNotConfirmedIsNamedToTheNetworksAdministrator(): void
     {
         $this->sites([1 => 1, 2 => 1, 3 => 1]);
@@ -208,6 +235,52 @@ final class NetworkTest extends ReportTestCase
         self::assertSame([1 => true, 2 => true, 3 => true], $leaving);
     }
 
+    /**
+     * A site that cannot record that it is leaving keeps no other from it: the sites after it
+     * stop their texts too, before the first request, and it still withdraws. Its log says so.
+     *
+     * @dataProvider waysToLeave
+     */
+    public function testASiteThatCannotStopItsTextsKeepsNoOtherFromStopping(bool $deleted): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 1]);
+        add_filter('query', static function ($query) {
+            if (WpStub::$site === 2 && $query === 'INSERT ' . Settings::LEAVING_OPTION) {
+                throw new \RuntimeException('sekret w wyjątku');
+            }
+            return $query;
+        });
+        $leaving = $codes = [];
+        $this->during(ReportSender::WITHDRAWAL_PATH, function () use (&$leaving, &$codes): void {
+            foreach ([1, 2, 3] as $site) {
+                switch_to_blog($site);
+                $leaving[$site] = $this->plugin->settings->leaving();
+                $codes[$site] = array_column($this->plugin->log->entries(), 'code');
+                restore_current_blog();
+            }
+        });
+        self::withdrawn();
+        self::withdrawn();
+        self::withdrawn();
+
+        if ($deleted) {
+            Uninstaller::run($this->plugin->wp);
+        } else {
+            call_user_func(WpStub::$lifecycle['deactivate'], true);
+        }
+
+        self::assertSame([1 => true, 2 => false, 3 => true], $leaving);
+        self::assertSame([1 => [], 2 => [Log::failureCode(Log::STEP_WITHDRAWAL)], 3 => []], $codes);
+        self::assertSame([self::key(1), self::key(2), self::key(3)], self::keysOfTheWithdrawals());
+        self::assertSame([], WpStub::$mails, 'every withdrawal was confirmed');
+    }
+
+    /** @return array<string,array{0:bool}> Whether the plugin is deleted, or deactivated for the network. */
+    public static function waysToLeave(): array
+    {
+        return ['deleted' => [true], 'deactivated for the network' => [false]];
+    }
+
     /** The list of the sites breaks off: those read are still asked, and the rest is told once. */
     public function testSitesThatCannotBeReadAreToldOnceAndStopNoOther(): void
     {
@@ -230,6 +303,64 @@ final class NetworkTest extends ReportTestCase
         self::assertSame(1, substr_count(WpStub::$mails[0][2], 'pozostałe witryny'));
         self::assertStringNotContainsString('sekret', $this->serverLog() . WpStub::$mails[0][2]);
         self::assertStringContainsString('sites: 1', $this->serverLog());
+    }
+
+    /** The same for the whole removal, whose first pass stops the runs. */
+    public function testARemovalWhoseListOfSitesBreaksOffStillWithdrawsAndTells(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        self::withdrawn();
+        self::withdrawn();
+        $wp = new class (WpStub::$clock) extends Platform {
+            public function eachSite(string $scope, callable $step): void
+            {
+                parent::eachSite($scope, $step);
+                throw new \RuntimeException('sekret w wyjątku');
+            }
+        };
+
+        try {
+            Uninstaller::run($wp);
+        } catch (\RuntimeException $e) {
+            // The last pass, which deletes: WordPress keeps the plugin, to be deleted again.
+        }
+
+        self::assertSame([self::key(1), self::key(2)], self::keysOfTheWithdrawals());
+        self::assertCount(1, WpStub::$mails);
+        self::assertStringNotContainsString('sekret', $this->serverLog() . WpStub::$mails[0][2]);
+    }
+
+    /** Shared rule F6: a site whose runs cannot be stopped keeps no other from stopping. */
+    public function testASiteWhoseRunsCannotBeStoppedStopsNoOther(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        switch_to_blog(2);
+        $this->plugin->reportSender->ensureScheduled();
+        restore_current_blog();
+        $scheduled = [];
+        add_filter('pre_http_request', static function ($answer) use (&$scheduled) {
+            switch_to_blog(2);
+            $scheduled[] = wp_next_scheduled(ReportSender::HOOK);
+            restore_current_blog();
+            return $answer;
+        });
+        self::withdrawn();
+        self::withdrawn();
+        $wp = new class (WpStub::$clock) extends Platform {
+            public function unscheduleAll(string $hook): void
+            {
+                if (WpStub::$site === 1 && WpStub::$requests === []) {
+                    throw new \RuntimeException('sekret w wyjątku');
+                }
+                parent::unscheduleAll($hook);
+            }
+        };
+
+        Uninstaller::run($wp);
+
+        self::assertSame([false, false], $scheduled);
+        self::assertStringContainsString('were not stopped', $this->serverLog());
+        self::assertStringNotContainsString('sekret', $this->serverLog());
     }
 
     /** Shared rule F6: a site whose tables fail stops no other, and is named. */

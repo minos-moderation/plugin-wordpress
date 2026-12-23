@@ -8,6 +8,7 @@ use Minos\Client\Signature;
 use Minos\WordPress\Meta;
 use Minos\WordPress\Settings;
 use Minos\WordPress\Submission;
+use Minos\WordPress\Tests\Support\BuiltInServer;
 
 /**
  * The plugin on a real WordPress: WordPress's own test library and a MySQL database whose
@@ -395,7 +396,7 @@ abstract class IntegrationTestCase extends \WP_UnitTestCase
     }
 
     /**
-     * Starts PHP's built-in server and waits until it answers.
+     * Starts PHP's built-in server, stopped after the test ({@see BuiltInServer}).
      *
      * @param string               $docroot The document root.
      * @param string|null          $router  A router script in it.
@@ -404,29 +405,8 @@ abstract class IntegrationTestCase extends \WP_UnitTestCase
      */
     private function serve(string $docroot, ?string $router, array $env): int
     {
-        for ($try = 0; $try < 5; $try++) {
-            $port = random_int(20000, 40000);
-            $command = [PHP_BINARY, '-S', "127.0.0.1:{$port}", '-t', $docroot];
-            if ($router !== null) {
-                $command[] = $docroot . '/' . $router;
-            }
-            // An array, not a string: a string runs through `sh -c`, and terminating the
-            // shell would leave PHP's server running.
-            $server = proc_open($command, [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
-                $pipes, null, getenv() + $env);
-            self::assertIsResource($server);
-            for ($wait = 0; $wait < 50; $wait++) {
-                $socket = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.1);
-                if ($socket !== false) {
-                    fclose($socket);
-                    $this->servers[] = [$server, $port];
-                    return $port;
-                }
-                usleep(100000);
-            }
-            proc_terminate($server);
-            proc_close($server);
-        }
-        self::fail('the built-in server did not start');
+        $started = BuiltInServer::start($docroot, $router, $env, $this->dir);
+        $this->servers[] = $started;
+        return $started[1];
     }
 }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Minos\WordPress\Admin;
 
+use Minos\Client\Signature;
 use Minos\WordPress\Log;
 use Minos\WordPress\Meta;
 use Minos\WordPress\Receiver;
@@ -264,7 +265,7 @@ final class SettingsPage
                 printf('<input type="number" class="small-text" id="%s" name="%s" value="%d" min="%d" max="%d" /> %s',
                     esc_attr($id), esc_attr($input), (int)$values['timeout_min'], Settings::MIN_TIMEOUT_MIN,
                     Settings::MAX_TIMEOUT_MIN, esc_html__('min', 'minos-moderation'));
-                self::help(__('Co najmniej i domyślnie 20 minut: brama próbuje dostarczyć werdykt do chwili krótko przed upływem 15 minut od przyjęcia komentarza, do tego zapas. Jeśli przy fail-open komentarz zostanie opublikowany bez werdyktu, a werdykt nadejdzie później, wtyczka go zastosuje — chyba że ktoś w międzyczasie zmienił status komentarza. Zmiana tekstu takiego komentarza wstrzymuje go i wysyła do ponownej oceny.', 'minos-moderation'));
+                self::help(__('Co najmniej i domyślnie 20 minut: brama próbuje dostarczyć werdykt do chwili krótko przed upływem 15 minut od przyjęcia komentarza, do tego zapas. Jeśli komentarz zostanie opublikowany (fail-open) albo wstrzymany (fail-closed) bez werdyktu, a werdykt nadejdzie później, wtyczka go zastosuje — chyba że ktoś w międzyczasie zmienił status komentarza. Zmiana tekstu takiego komentarza wstrzymuje go i wysyła do ponownej oceny.', 'minos-moderation'));
                 break;
             case 'censored_mode':
                 $this->radios($input, $values['censored_mode'], [
@@ -327,6 +328,10 @@ final class SettingsPage
             echo '<div class="notice notice-warning inline"><p>' . esc_html__('Ten adres nie zaczyna się od https://. Brama dostarcza werdykty wyłącznie przez HTTPS, na nazwę domeny o publicznym adresie — bez tego werdykty nie dotrą.', 'minos-moderation') . '</p></div>';
         }
 
+        foreach (self::rejectionMessages($this->log->rejections()) as $message) {
+            echo '<div class="notice notice-error inline"><p>' . esc_html($message) . '</p></div>';
+        }
+
         echo '<form action="options.php" method="post">';
         settings_fields(self::GROUP);
         do_settings_sections(self::SLUG);
@@ -336,6 +341,29 @@ final class SettingsPage
         $this->renderStats();
         $this->renderLog();
         echo '</div>';
+    }
+
+    /**
+     * What the administrator can do about deliveries refused for their signature: the clock,
+     * or the secret. None of it names the secret, the header or the body.
+     *
+     * @param array<string,array{count:int,last:int,skew:int}> $rejections {@see Log::rejections}.
+     * @return array<int,string> Polish texts.
+     */
+    private static function rejectionMessages(array $rejections): array
+    {
+        $texts = [
+            Signature::STALE     => __('Brama doręcza werdykty, ale zegar tego serwera różni się od jej zegara o %1$d s (dopuszczalne: %4$d s), więc wtyczka je odrzuca. Ustaw zegar serwera (synchronizacja NTP) albo poproś o to firmę hostingową. Odrzuconych doręczeń: co najmniej %2$d, ostatnie %3$s.', 'minos-moderation'),
+            Signature::MISMATCH  => __('Na adres webhooka przychodzą doręczenia, ale ich podpis się nie zgadza, więc wtyczka je odrzuca. Sprawdź, czy „Sekret webhooka” to dokładnie ten, który wydano razem z kluczem, i czy nic po drodze (serwer pośredni, zapora) nie zmienia treści żądań. Odrzuconych doręczeń: co najmniej %2$d, ostatnie %3$s.', 'minos-moderation'),
+            Signature::MALFORMED => __('Na adres webhooka przychodzą żądania bez podpisu bramy, więc wtyczka je odrzuca. Jeśli werdykty nie docierają, sprawdź, czy serwer pośredni albo zapora nie usuwa nagłówka X-Wergiliusz-Podpis; w przeciwnym razie to przypadkowe żądania z sieci. Odrzuconych żądań: co najmniej %2$d, ostatnie %3$s.', 'minos-moderation'),
+        ];
+        $messages = [];
+        foreach (array_intersect_key($texts, $rejections) as $reason => $text) {
+            $row = $rejections[$reason];
+            $messages[] = sprintf($text, $row['skew'], $row['count'], wp_date('Y-m-d H:i', $row['last']), Signature::DEFAULT_TOLERANCE_S)
+                . ' ' . __('Komunikat zniknie po pierwszym przyjętym werdykcie.', 'minos-moderation');
+        }
+        return $messages;
     }
 
     /**

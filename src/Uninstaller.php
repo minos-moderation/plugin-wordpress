@@ -21,7 +21,8 @@ final class Uninstaller
     /** Every option the plugin writes. */
     public const OPTIONS = [
         Settings::OPTION, Settings::KEY_OPTION, Settings::SECRET_OPTION, Log::OPTION,
-        Log::CONFIG_ERROR_OPTION, Log::PAUSE_OPTION, Log::REPORTING_OPTION, Upgrade::OPTION,
+        Log::CONFIG_ERROR_OPTION, Log::PAUSE_OPTION, Log::REPORTING_OPTION, Log::REJECTED_OPTION,
+        Upgrade::OPTION,
         Settings::LEAVING_OPTION,
     ];
 
@@ -35,6 +36,20 @@ final class Uninstaller
      */
     public static function run(Platform $wp): void
     {
+        // The runs first (shared rule R7): WordPress deletes a plugin that is still active in
+        // single sites of a network, where WP-Cron goes on.
+        try {
+            $wp->eachSite(Platform::EVERY_SITE, static function () use ($wp): void {
+                try {
+                    self::stopCron($wp);
+                } catch (\Throwable $e) {
+                    $wp->serverLog('Minos: the scheduled runs of ' . $wp->siteUrl() . ' were not stopped.');
+                }
+            });
+        } catch (\Throwable $e) {
+            // The list of the sites broke off: the withdrawals and the e-mail still have to go.
+            $wp->serverLog('Minos: the scheduled runs of some sites were not stopped.');
+        }
         (new Plugin($wp))->consent->beforeUninstall();
         $wp->eachSite(Platform::EVERY_SITE, static function () use ($wp): void {
             try {
@@ -65,6 +80,17 @@ final class Uninstaller
         foreach (Meta::ALL as $key) {
             $wp->deleteMetaEverywhere($key);
         }
+        self::stopCron($wp);
+    }
+
+    /**
+     * Ends the scheduled events of the current site.
+     *
+     * @param Platform $wp The WordPress adapter.
+     * @return void
+     */
+    private static function stopCron(Platform $wp): void
+    {
         foreach (Plugin::cronHooks() as $hook) {
             $wp->unscheduleAll($hook);
         }

@@ -6,6 +6,7 @@ namespace Minos\WordPress\Tests\Unit;
 
 use Minos\Client\Signature;
 use Minos\WordPress\Admin\CommentsScreen;
+use Minos\WordPress\Admin\SettingsPage;
 use Minos\WordPress\Log;
 use Minos\WordPress\Meta;
 use Minos\WordPress\Outcome;
@@ -134,6 +135,145 @@ final class ReceiverTest extends PluginTestCase
 
         $request->set_body($vector['body'] . ' ');
         self::assertSame(401, $this->plugin->receiver->handle($request)->get_status(), 'and only the signed bytes');
+    }
+
+    /**
+     * On the gateway's vector: a refused delivery tells the administrator what to look at, the
+     * clock or the secret, and leaves nothing of the body, the header or the secret behind.
+     *
+     * @dataProvider refusedVectors
+     */
+    public function testARefusedDeliverySaysWhyOnTheSettingsPage(int $shift, string $more, bool $signed, string $reason, int $skew, string $told, string $notTold): void
+    {
+        $vector = $this->vector($shift);
+        $header = $signed ? $vector['header'] : null;
+
+        self::assertSame(401, $this->deliverRaw($vector['body'] . $more, $header));
+
+        self::assertSame([$reason => ['count' => 1, 'last' => $this->now, 'skew' => $skew]], WpStub::$options[Log::REJECTED_OPTION]);
+        self::assertFalse(WpStub::$autoload[Log::REJECTED_OPTION]);
+        $page = $this->settingsPage();
+        self::assertStringContainsString($told, $page);
+        self::assertStringNotContainsString($notTold, $page);
+        self::assertStringContainsString('co najmniej 1', $page);
+        $stored = (string)json_encode([WpStub::$options[Log::REJECTED_OPTION], $this->plugin->log->entries()]);
+        foreach ([$vector['secret'], substr($vector['header'], -64)] as $private) {
+            self::assertStringNotContainsString((string)$private, $stored);
+            self::assertStringNotContainsString((string)$private, $page);
+        }
+    }
+
+    /** @return array<string,array{0:int,1:string,2:bool,3:string,4:int,5:string,6:string}> */
+    public static function refusedVectors(): array
+    {
+        $clock = 'zegar tego serwera różni się';
+        $secret = 'podpis się nie zgadza';
+        return [
+            'the clock is ahead'           => [301, '', true, Signature::STALE, 301, $clock . ' od jej zegara o 301 s', $secret],
+            'the clock is behind'          => [-90000, '', true, Signature::STALE, 90000, $clock . ' od jej zegara o 90000 s', $secret],
+            'another body'                 => [0, ' ', true, Signature::MISMATCH, 0, $secret, $clock],
+            'old, and not the gateway\'s'  => [301, ' ', true, Signature::MISMATCH, 0, $secret, $clock],
+            'no signature'                 => [0, '', false, Signature::MALFORMED, 0, 'bez podpisu bramy', $secret],
+        ];
+    }
+
+    public function testAnAcceptedDeliveryOrANewSecretEndsTheMessage(): void
+    {
+        $vector = $this->vector(301);
+        $this->deliverRaw($vector['body'], $vector['header']);
+        self::assertStringContainsString('zegar tego serwera', $this->settingsPage());
+
+        $this->now -= 1;
+        self::assertSame(200, $this->deliverRaw($vector['body'], $vector['header']));
+
+        self::assertArrayNotHasKey(Log::REJECTED_OPTION, WpStub::$options);
+        self::assertStringNotContainsString('zegar tego serwera', $this->settingsPage());
+
+        $this->deliverRaw($vector['body'] . ' ', $vector['header']);
+        self::assertArrayHasKey(Log::REJECTED_OPTION, WpStub::$options);
+        update_option(Settings::SECRET_OPTION, self::SECRET);
+        self::assertArrayNotHasKey(Log::REJECTED_OPTION, WpStub::$options);
+    }
+
+    /** Anyone can post to the webhook: one write a minute for each reason, whatever they send. */
+    public function testRefusedDeliveriesWriteAtMostOnceAMinuteForEachReason(): void
+    {
+        $vector = $this->vector(0);
+        $writes = 0;
+        add_filter('query', static function ($query) use (&$writes) {
+            $writes += preg_match('/^(INSERT|UPDATE) /', $query);
+            return $query;
+        });
+        for ($second = 0; $second < 120; $second++) {
+            self::assertSame(401, $this->deliverRaw($vector['body'], null));
+            self::assertSame(401, $this->deliverRaw('x' . $second, 't=' . $this->now . ',v1=' . str_repeat('0', 64)));
+            $this->now++;
+        }
+
+        self::assertSame(4, $writes);
+        self::assertSame([], WpStub::$optionWrites);
+        self::assertSame([], $this->plugin->log->entries(), 'the log is not pushed out');
+        $rejections = $this->plugin->log->rejections();
+        ksort($rejections);
+        self::assertSame([Signature::MALFORMED => 2, Signature::MISMATCH => 2], array_map(static function (array $row): int {
+            return $row['count'];
+        }, $rejections));
+
+        $this->now += Log::REJECTED_DAYS * 86400;
+        self::assertSame([], $this->plugin->log->rejections(), 'told for a week');
+        $this->deliverRaw($vector['body'], null);
+        self::assertSame(1, $this->plugin->log->rejections()[Signature::MALFORMED]['count']);
+    }
+
+    /** What the database or another plugin's hook does to the count changes no answer. */
+    public function testCountingARefusalNeverChangesTheAnswer(): void
+    {
+        $vector = $this->vector(0);
+        add_filter('query', static function (): void {
+            throw new \RuntimeException('sekret w wyjątku');
+        });
+
+        self::assertSame(401, $this->deliverRaw($vector['body'], null));
+        self::assertArrayNotHasKey(Log::REJECTED_OPTION, WpStub::$options);
+    }
+
+    /**
+     * The gateway's signature vector, with its secret stored and the clock moved from it.
+     *
+     * @return array<string,mixed> The vector.
+     */
+    private function vector(int $shift): array
+    {
+        $vector = json_decode((string)file_get_contents(__DIR__ . '/../../vendor/minos-moderation/client-php/vectors/signature.json'), true);
+        self::assertIsArray($vector, 'run composer install');
+        $this->configure();
+        WpStub::$options[Settings::SECRET_OPTION] = $vector['secret'];
+        $this->now = (int)$vector['timestamp'] + $shift;
+        WpStub::$optionWrites = [];
+        return $vector;
+    }
+
+    /** Delivers exact bytes under an exact header, or without one. */
+    private function deliverRaw(string $body, ?string $header): int
+    {
+        $request = new \WP_REST_Request('POST');
+        $request->set_body($body);
+        if ($header !== null) {
+            $request->set_header(Signature::HEADER, $header);
+        }
+        return $this->plugin->receiver->handle($request)->get_status();
+    }
+
+    /** What the administrator reads in Settings → Minos. */
+    private function settingsPage(): string
+    {
+        $user = WpStub::$currentUser;
+        WpStub::$currentUser = 1;
+        WpStub::$userCaps[1] = ['manage_options'];
+        ob_start();
+        (new SettingsPage($this->plugin->settings, $this->plugin->log, $this->plugin->receiver, $this->plugin->stats, $this->plugin->reports))->render();
+        WpStub::$currentUser = $user;
+        return (string)ob_get_clean();
     }
 
     public function testASignedBodyThatIsNotAPayloadIs400(): void

@@ -169,7 +169,9 @@ final class Submission
     }
 
     /**
-     * `rest_insert_comment` action: the REST API inserts without `comment_post`.
+     * `rest_insert_comment` action: the REST API inserts without `comment_post`. For an update
+     * it is the one place that shows a person asked for a hold: WordPress fires no transition
+     * when the comment is held already, by the plugin or by the edit in the same request.
      *
      * @param object $comment  The `WP_Comment`.
      * @param mixed  $request  The `WP_REST_Request`.
@@ -180,6 +182,11 @@ final class Submission
     {
         if ($creating === true && is_object($comment) && isset($comment->comment_ID)) {
             $this->start((int)$comment->comment_ID, $comment->comment_approved ?? null);
+        } elseif ($creating === false && is_object($comment) && isset($comment->comment_ID)
+            && $request instanceof \WP_REST_Request
+            && in_array((string)$request->get_param('status'), ['hold', '0'], true)
+            && (string)($comment->comment_approved ?? '') === '0') {
+            $this->outcome->heldByPerson((int)$comment->comment_ID);
         }
     }
 
@@ -202,7 +209,7 @@ final class Submission
         $unassessed = $status === Meta::PENDING
             || ($status === Meta::UNASSESSED && $this->wp->meta($id, Meta::TIMED_OUT) === '1');
         if (!$this->settings->all()['enabled'] || !$unassessed) {
-            $this->outcome->forgetAutoPublication($id);
+            $this->outcome->forgetFailureMode($id);
             return;
         }
         // Not sent yet, or the text is unchanged (an edit of the author's name, say): the
@@ -264,6 +271,7 @@ final class Submission
     {
         if ($old !== $new) {
             $this->log->endPause();
+            $this->log->clearRejected();
         }
     }
 
@@ -319,7 +327,7 @@ final class Submission
         $approved = (string)$comment->comment_approved;
         if ($approved === '1' && $this->wp->meta($id, Meta::AUTO_PUBLISHED) === '1') {
             $this->wp->deleteMeta($id, Meta::AUTO_PUBLISHED);
-            if (!$this->wp->setStatus($id, 'hold')) {
+            if (!$this->outcome->holdAgain($id)) {
                 $this->wp->setMeta($id, Meta::AUTO_PUBLISHED, '1');
                 return false;
             }
@@ -331,7 +339,7 @@ final class Submission
         $this->wp->setMeta($id, Meta::WAITING, '1');
         $this->wp->setMeta($id, Meta::HELD_AT, $this->wp->now());
         foreach ([Meta::SUBMITTED_AT, Meta::RETRY_AT, Meta::ATTEMPTS, Meta::SENT_HASH, Meta::SENT_CHARS,
-            Meta::TIMED_OUT, Meta::ERROR, Meta::DECIDED_AT] as $key) {
+            Meta::TIMED_OUT, Meta::AUTO_HELD, Meta::ERROR, Meta::DECIDED_AT] as $key) {
             $this->wp->deleteMeta($id, $key);
         }
         return true;

@@ -19,7 +19,9 @@ defined('ABSPATH') || exit;
  *   whatever the verdict, so Minos adds a check and never removes one;
  * - it changes only a comment that is still held, or one it published itself under
  *   fail-open and nobody touched since: when a person approved, spammed or trashed it, the
- *   verdict is recorded and the person's decision stays;
+ *   verdict is recorded and the person's decision stays. A verdict that comes after the
+ *   failure mode held the comment applies as if it had come in time (shared rule A6), unless
+ *   a person changed its status since;
  * - a verdict applies only to the text that was sent: the receiver sends a comment that no
  *   longer reads as that text again, as its next revision;
  * - a comment longer than the gateway assesses (3000 characters) was assessed on its
@@ -39,7 +41,7 @@ defined('ABSPATH') || exit;
  *   person decides, with the support cue in the "Minos" column, in the comments screen's
  *   notice and in the moderator's e-mail. The cue is a signal whatever happened to the
  *   comment: one that comes with a verdict the plugin no longer applies (a person decided,
- *   the text changed, the failure mode settled it) is recorded all the same
+ *   the text changed) is recorded all the same
  *   ({@see supportAfterDecision}), and the comment's status stays.
  *
  * The final status is written after the action, never before: when another plugin's hook
@@ -85,6 +87,14 @@ final class Outcome
     private $authorNotRecipient = [];
 
     /**
+     * The comments the plugin put back on hold in this request because their text changed
+     * ({@see holdAgain}), until their status changes again.
+     *
+     * @var array<int,bool>
+     */
+    private $heldAgain = [];
+
+    /**
      * @param Platform $wp       The WordPress adapter.
      * @param Settings $settings The settings.
      * @param Log      $log      The administrator's log.
@@ -98,10 +108,10 @@ final class Outcome
 
     /**
      * Whether a delivered verdict may still change a comment: it is for the comment's
-     * current revision, and the comment waits for its verdict or stands published by the
-     * plugin's own fail-open decision with nobody touching it since. Anything else is a
-     * repeated delivery, a late one with nothing left to do, or a verdict for a text the
-     * comment no longer has.
+     * current revision, and the comment waits for its verdict, or stands as the failure mode
+     * left it when no verdict came in time (published, shared rule A3, or held, A6) with
+     * nobody touching it since. Anything else is a repeated delivery, a late one with nothing
+     * left to do, or a verdict for a text the comment no longer has.
      *
      * @param int $id       The comment.
      * @param int $revision The revision the verdict is for (0 for `wp:<id>`).
@@ -111,7 +121,8 @@ final class Outcome
     {
         return $revision === (int)$this->wp->meta($id, Meta::REVISION)
             && ($this->wp->meta($id, Meta::STATUS) === Meta::PENDING
-                || $this->wp->meta($id, Meta::AUTO_PUBLISHED) === '1');
+                || $this->wp->meta($id, Meta::AUTO_PUBLISHED) === '1'
+                || $this->wp->meta($id, Meta::AUTO_HELD) === '1');
     }
 
     /**
@@ -172,6 +183,11 @@ final class Outcome
     public function verdict(int $id, array $payload): void
     {
         $late = $this->wp->meta($id, Meta::AUTO_PUBLISHED) === '1';
+        $lateHeld = $this->wp->meta($id, Meta::AUTO_HELD) === '1';
+        if ($lateHeld && $payload['status'] !== WebhookPayload::ASSESSED) {
+            // The failure mode was applied already (and `parse` gives no cue without a verdict).
+            return;
+        }
         // A cue recorded before (with the verdict on an earlier text) still counts: a
         // comment that carries it is never marked as spam nor taken off the page.
         $support = $payload['wsparcie'] === true || $this->wp->meta($id, Meta::SUPPORT) === '1';
@@ -206,9 +222,13 @@ final class Outcome
             return;
         }
         // A comment a person decided on keeps that decision: only the verdict is recorded,
-        // and its support cue noted as one that came after the decision.
+        // and its support cue noted as one that came after the decision. One the failure mode
+        // held gets its verdict as if it had come in time (shared rule A6), but no second
+        // failure mode.
         if ($this->isHeld($id)) {
-            $this->act($id, $action, $masked);
+            if (!$lateHeld || $action !== self::FAILURE_MODE) {
+                $this->act($id, $action, $masked);
+            }
         } elseif ($payload['wsparcie'] === true) {
             $this->wp->setMeta($id, Meta::SUPPORT_AFTER_DECISION, '1');
         }
@@ -218,8 +238,7 @@ final class Outcome
     /**
      * Shared rule A7 for a verdict the plugin no longer applies: its `wsparcie` is still a
      * signal for the moderators. A person decided on the comment (approved, held, spammed,
-     * trashed or edited it), its text changed since it was sent, or the failure mode
-     * settled it after the timeout: the cue is recorded ({@see Meta::SUPPORT}, so the
+     * trashed or edited it) or its text changed since it was sent: the cue is recorded ({@see Meta::SUPPORT}, so the
      * "Minos" column and the comments screen's notice show it), with the note that it came
      * after the decision ({@see Meta::SUPPORT_AFTER_DECISION}), and a comment that is held
      * and no longer waits for a verdict gets the moderator's e-mail, which names the cue.
@@ -353,7 +372,8 @@ final class Outcome
 
     /**
      * The failure mode for a comment whose verdict can no longer arrive in time. Such a
-     * comment was never assessed, so an edit of it is sent again ({@see Meta::TIMED_OUT}).
+     * comment was never assessed, so an edit of it is sent again ({@see Meta::TIMED_OUT}). One
+     * it held is marked, so a verdict that still comes is applied ({@see Meta::AUTO_HELD}).
      *
      * @param int         $id    The comment.
      * @param string|null $error The refusal that made the wait hopeless, or null.
@@ -363,6 +383,10 @@ final class Outcome
     {
         $this->wp->setMeta($id, Meta::TIMED_OUT, '1');
         $this->withoutVerdict($id, $error);
+        if ($this->isHeld($id)) {
+            // Last: a step that fails before it leaves a comment no late verdict changes.
+            $this->wp->setMeta($id, Meta::AUTO_HELD, '1');
+        }
     }
 
     /**
@@ -488,12 +512,13 @@ final class Outcome
     }
 
     /**
-     * `transition_comment_status` action: a status change after the plugin's own
-     * publication (a person unapproved, spammed or trashed the comment) is a decision a
-     * later verdict does not overrule. When the person held a comment whose publication on
-     * its verdict was unfinished (another plugin's hook threw after WordPress approved it),
-     * the comment is settled as `nieocenione` there and then: it still waited for its
-     * verdict, and the next delivery would publish it again over the person's hold.
+     * `transition_comment_status` action: a status change by a person is a decision a later
+     * verdict does not overrule. The marks that let one apply after the failure mode go
+     * ({@see forgetFailureMode}). When the person put a comment that still waited for its
+     * verdict back on hold (one they approved, spammed or trashed before, or one whose
+     * publication on its verdict was unfinished because another plugin's hook threw after
+     * WordPress approved it), the comment is settled as `nieocenione` there and then
+     * ({@see heldByPerson}).
      *
      * @param mixed $newStatus The new status.
      * @param mixed $oldStatus The old status.
@@ -502,26 +527,51 @@ final class Outcome
      */
     public function onStatusChange($newStatus, $oldStatus, $comment): void
     {
-        if ($this->writing || !is_object($comment) || !isset($comment->comment_ID)) {
+        if (!is_object($comment) || !isset($comment->comment_ID)) {
             return;
         }
         $id = (int)$comment->comment_ID;
-        $published = $this->wp->meta($id, Meta::AUTO_PUBLISHED) === '1';
-        $this->forgetAutoPublication($id);
-        if ($published && $newStatus === 'unapproved' && $this->wp->meta($id, Meta::STATUS) === Meta::PENDING) {
-            try {
-                $this->settle($id, Meta::UNASSESSED);
-            } catch (\Throwable $e) {
-                // In the person's request: nothing escapes. Without its status and its
-                // waiting keys the comment no longer awaits a verdict, so neither a
-                // redelivery nor the sweep's timeout publishes it over the person's hold.
-                $this->failed(Log::STEP_VERDICT, $id);
-                foreach ([Meta::STATUS, Meta::WAITING, Meta::RETRY_AT] as $key) {
-                    try {
-                        $this->wp->deleteMeta($id, $key);
-                    } catch (\Throwable $ignored) {
-                        // Nothing more can be done here.
-                    }
+        if ($newStatus !== 'unapproved') {
+            // Whoever changed it: the next hold is not the one the edit announces.
+            unset($this->heldAgain[$id]);
+        }
+        if ($this->writing) {
+            return;
+        }
+        if ($newStatus === 'unapproved' && !isset($this->heldAgain[$id])) {
+            $this->heldByPerson($id);
+        } else {
+            $this->forgetFailureMode($id);
+        }
+    }
+
+    /**
+     * A person put a comment on hold, or asked for that while it was held already: no verdict
+     * and no timeout changes it any more. One that still waited reads like one nobody touched,
+     * and the next delivery would publish it over the person's hold, so it is settled as
+     * `nieocenione`.
+     *
+     * @param int $id The comment.
+     * @return void
+     */
+    public function heldByPerson(int $id): void
+    {
+        $this->forgetFailureMode($id);
+        if ($this->wp->meta($id, Meta::STATUS) !== Meta::PENDING) {
+            return;
+        }
+        try {
+            $this->settle($id, Meta::UNASSESSED);
+        } catch (\Throwable $e) {
+            // In the person's request: nothing escapes. Without its status and its
+            // waiting keys the comment no longer awaits a verdict, so neither a
+            // redelivery nor the sweep's timeout publishes it over the person's hold.
+            $this->failed(Log::STEP_VERDICT, $id);
+            foreach ([Meta::STATUS, Meta::WAITING, Meta::RETRY_AT] as $key) {
+                try {
+                    $this->wp->deleteMeta($id, $key);
+                } catch (\Throwable $ignored) {
+                    // Nothing more can be done here.
                 }
             }
         }
@@ -628,6 +678,7 @@ final class Outcome
         $this->wp->setMeta($id, Meta::DECIDED_AT, $this->wp->now());
         $this->wp->deleteMeta($id, Meta::RETRY_AT);
         $this->wp->deleteMeta($id, Meta::WAITING);
+        $this->wp->deleteMeta($id, Meta::AUTO_HELD);
     }
 
     /**
@@ -713,14 +764,18 @@ final class Outcome
     }
 
     /**
-     * Leaves a comment held for manual moderation, and tells the moderator.
+     * Leaves a comment held for manual moderation, and tells the moderator, once: about one the
+     * failure mode held they know already (shared rule A4), unless the verdict brings the
+     * support cue, which that e-mail did not have (A7).
      *
      * @param int $id The comment.
      * @return void
      */
     private function hold(int $id): void
     {
-        $this->scheduleNotification($id);
+        if ($this->wp->meta($id, Meta::AUTO_HELD) !== '1' || $this->wp->meta($id, Meta::SUPPORT) === '1') {
+            $this->scheduleNotification($id);
+        }
     }
 
     /**
@@ -735,16 +790,32 @@ final class Outcome
     }
 
     /**
-     * Forgets that the plugin published a comment under fail-open: a person's status change
-     * or edit after that publication stands.
+     * Puts a published comment back on hold, because its new text needs an assessment. An edit
+     * announces that change of status once more when it ends (`wp_update_comment`), after the
+     * new text began to wait: neither time is it a person's hold ({@see onStatusChange}).
+     *
+     * @param int $id The comment.
+     * @return bool Whether it is held now.
+     */
+    public function holdAgain(int $id): bool
+    {
+        $this->heldAgain[$id] = true;
+        return $this->setStatus($id, 'hold');
+    }
+
+    /**
+     * Forgets that the failure mode published or held a comment: a person's status change or
+     * edit after it stands, and a late verdict changes nothing.
      *
      * @param int $id The comment.
      * @return void
      */
-    public function forgetAutoPublication(int $id): void
+    public function forgetFailureMode(int $id): void
     {
-        if ($id > 0 && $this->wp->meta($id, Meta::AUTO_PUBLISHED) === '1') {
-            $this->wp->deleteMeta($id, Meta::AUTO_PUBLISHED);
+        foreach ($id > 0 ? [Meta::AUTO_PUBLISHED, Meta::AUTO_HELD] : [] as $key) {
+            if ($this->wp->meta($id, $key) === '1') {
+                $this->wp->deleteMeta($id, $key);
+            }
         }
     }
 

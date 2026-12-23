@@ -208,6 +208,52 @@ final class NetworkTest extends ReportTestCase
         self::assertSame([1 => true, 2 => true, 3 => true], $leaving);
     }
 
+    /**
+     * A site that cannot record that it is leaving keeps no other from it: the sites after it
+     * stop their texts too, before the first request, and it still withdraws. Its log says so.
+     *
+     * @dataProvider waysToLeave
+     */
+    public function testASiteThatCannotStopItsTextsKeepsNoOtherFromStopping(bool $deleted): void
+    {
+        $this->sites([1 => 1, 2 => 1, 3 => 1]);
+        add_filter('query', static function ($query) {
+            if (WpStub::$site === 2 && $query === 'INSERT ' . Settings::LEAVING_OPTION) {
+                throw new \RuntimeException('sekret w wyjątku');
+            }
+            return $query;
+        });
+        $leaving = $codes = [];
+        $this->during(ReportSender::WITHDRAWAL_PATH, function () use (&$leaving, &$codes): void {
+            foreach ([1, 2, 3] as $site) {
+                switch_to_blog($site);
+                $leaving[$site] = $this->plugin->settings->leaving();
+                $codes[$site] = array_column($this->plugin->log->entries(), 'code');
+                restore_current_blog();
+            }
+        });
+        self::withdrawn();
+        self::withdrawn();
+        self::withdrawn();
+
+        if ($deleted) {
+            Uninstaller::run($this->plugin->wp);
+        } else {
+            call_user_func(WpStub::$lifecycle['deactivate'], true);
+        }
+
+        self::assertSame([1 => true, 2 => false, 3 => true], $leaving);
+        self::assertSame([1 => [], 2 => [Log::failureCode(Log::STEP_WITHDRAWAL)], 3 => []], $codes);
+        self::assertSame([self::key(1), self::key(2), self::key(3)], self::keysOfTheWithdrawals());
+        self::assertSame([], WpStub::$mails, 'every withdrawal was confirmed');
+    }
+
+    /** @return array<string,array{0:bool}> Whether the plugin is deleted, or deactivated for the network. */
+    public static function waysToLeave(): array
+    {
+        return ['deleted' => [true], 'deactivated for the network' => [false]];
+    }
+
     /** The list of the sites breaks off: those read are still asked, and the rest is told once. */
     public function testSitesThatCannotBeReadAreToldOnceAndStopNoOther(): void
     {

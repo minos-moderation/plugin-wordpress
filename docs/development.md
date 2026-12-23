@@ -28,6 +28,7 @@ The administrator's manual is `README.md` (Polish). This page is for developers.
 | `src/Admin/` | Settings → Minos, the "Minos" comments column, the admin notices, and what they say about reports and the consent (`ReportsScreen`). |
 | `src/Meta.php` | Every `_minos_*` comment meta key (all removed on uninstall). |
 | `tests/stubs/wordpress.php` | Hand-written stubs of the WordPress functions the plugin calls. |
+| `tests/Support/BuiltInServer.php` | PHP's built-in server for the tests over HTTP: it counts as started only when it says so itself, never because its port answers. |
 | `tests/Unit/` | The real handlers on the stubs. |
 | `tests/EndToEnd/` | The plugin against the mock gateway over real HTTP. |
 | `tests/Integration/` | The plugin on a real WordPress and its test library (`phpunit-integration.xml.dist`, installed by `bin/install-wp-tests.sh`), against the mock gateway. |

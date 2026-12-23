@@ -473,7 +473,8 @@ vendor/bin/phpunit
 
 CI (`.github/workflows/tests.yml`) runs `php -l` over the plugin, the suite and the zip
 build on PHP 7.4 and 8.3, and the integration suite in its own job, "WordPress integration",
-on WordPress 6.0 with PHP 7.4 and the latest WordPress with PHP 8.3. Every `uses:` in the
+on WordPress 6.0 with PHP 7.4 and the latest WordPress with PHP 8.3, each on a single site and
+on a multisite network. Every `uses:` in the
 workflows is pinned to a full commit SHA with its version in a trailing comment
 (`owner/action@<40-hex sha>  # v5.0.0`); to move a pin, resolve the new release tag to its
 commit (`git ls-remote https://github.com/<owner>/<action> refs/tags/<tag>^{}` for an
@@ -521,11 +522,11 @@ change the SHA and the comment together in every workflow. The suite needs `ext-
   vendor/bin/phpunit -c phpunit-integration.xml.dist
   ```
 
-  `NetworkTest` needs a multisite installation and is skipped without one; CI does not run it
-  yet:
+  `NetworkTest` needs a multisite installation and is skipped without one. CI runs the whole
+  suite a second time on a network, where a skipped test fails the job:
 
   ```bash
-  WP_MULTISITE=1 vendor/bin/phpunit -c phpunit-integration.xml.dist
+  WP_MULTISITE=1 vendor/bin/phpunit -c phpunit-integration.xml.dist --fail-on-skipped
   ```
 
   The script takes WordPress from the release tag of its Git mirror

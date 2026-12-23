@@ -111,12 +111,11 @@ final class Consent
      */
     public function withdrawOne(int $commentId): bool
     {
-        $relayed = explode(' ', $this->wp->meta($commentId, Meta::RELAYED), 2);
-        if (count($relayed) !== 2) {
+        $relayed = RelayedMark::relayed($this->wp->meta($commentId, Meta::RELAYED));
+        if ($relayed === null) {
             return false;
         }
-        [$key, $item] = $relayed;
-        $this->queue->withdraw(ReportQueue::ONE, $item, $key);
+        $this->queue->withdraw(ReportQueue::ONE, $relayed['item'], $relayed['key']);
         $this->wp->deleteMeta($commentId, Meta::RELAYED);
         return true;
     }

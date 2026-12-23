@@ -521,7 +521,7 @@ final class ReportSender
             $this->textSent = true;
             $relayedBefore = $this->wp->meta($commentId, Meta::RELAYED);
             if ($this->wp->comment($commentId) !== null) {
-                $this->wp->setMeta($commentId, Meta::RELAYED, $key . ' ' . $item);
+                $this->wp->setMeta($commentId, Meta::RELAYED, RelayedMark::of($this->wp->now(), $key, $item));
             }
         }
         $answer = $this->post(self::REPORT_PATH, $apiKey, self::body($report, $text), self::TIMEOUT_S,
@@ -577,6 +577,8 @@ final class ReportSender
      * says otherwise: it checks a report before it relays the text, so its own `4xx` relayed
      * nothing, while no answer, a `5xx` or a proxy's page may hide that it did. However the
      * request ended, a withdrawal that was sent before it did is sent again (shared rule R6).
+     * When this text did not get there, the comment's mark is what it was, with the moment of
+     * the handover before this one.
      *
      * @param string              $name          The report's option.
      * @param array<string,mixed> $report        The report.

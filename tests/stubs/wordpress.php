@@ -711,9 +711,9 @@ function get_comment($comment = null, $output = OBJECT)
 }
 
 /**
- * The subset of `WP_Comment_Query` the plugin uses: status, one meta pair (`=`, `<`, `>=`),
- * user or e-mail, a `comment_date_gmt` lower bound, ids, objects or a count, a limit, the
- * order by id (descending unless `ASC`, as in core).
+ * The subset of `WP_Comment_Query` the plugin uses: status, one meta pair (`=`, `<`, `>=`,
+ * `NOT REGEXP`, its pattern trimmed as in core), user or e-mail, a `comment_date_gmt` lower
+ * bound, ids, objects or a count, a limit, the order by id (descending unless `ASC`, as in core).
  */
 function get_comments($args = [])
 {
@@ -736,7 +736,8 @@ function get_comments($args = [])
                 $left = $numeric ? (int)$meta : $meta;
                 $right = $numeric ? (int)$args['meta_value'] : (string)$args['meta_value'];
                 if (($compare === '=' && $left !== $right) || ($compare === '<' && !($left < $right))
-                    || ($compare === '>=' && !($left >= $right))) {
+                    || ($compare === '>=' && !($left >= $right))
+                    || ($compare === 'NOT REGEXP' && preg_match('/' . trim($right) . '/', $left) === 1)) {
                     continue;
                 }
             }
@@ -784,7 +785,8 @@ function get_comment_meta($id, $key = '', $single = false)
 /**
  * As core's `update_metadata`: the `update_comment_metadata` short-circuit (a test returns
  * `false` there for a write the database refuses), then `false` also when the stored value
- * already is the new one, since nothing was written.
+ * already is the new one, since nothing was written. With a previous value, only a row that
+ * holds it is written.
  */
 function update_comment_meta($id, $key, $value, $prev = '')
 {
@@ -794,7 +796,8 @@ function update_comment_meta($id, $key, $value, $prev = '')
     if ($check !== null) {
         return (bool)$check;
     }
-    if ((WpStub::$meta[(int)$id][$key] ?? null) === $value) {
+    $stored = WpStub::$meta[(int)$id][$key] ?? null;
+    if ($stored === $value || ($stored !== null && (string)$prev !== '' && $stored !== (string)$prev)) {
         return false;
     }
     WpStub::$meta[(int)$id][$key] = $value;
@@ -803,6 +806,9 @@ function update_comment_meta($id, $key, $value, $prev = '')
 
 function delete_comment_meta($id, $key, $value = '')
 {
+    if ((string)$value !== '' && (WpStub::$meta[(int)$id][$key] ?? null) !== wp_unslash($value)) {
+        return false;
+    }
     unset(WpStub::$meta[(int)$id][$key]);
     return true;
 }

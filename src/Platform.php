@@ -269,13 +269,15 @@ class Platform
      * @param int        $id    The comment id.
      * @param string     $key   The meta key.
      * @param string|int $value The value.
+     * @param string     $old   Write only over this value, when given: WordPress puts it into
+     *     the condition of its `UPDATE`, and does not unslash it.
      * @return void
      * @throws \RuntimeException When the value is not stored. Its message names the key only.
      */
-    public function setMeta(int $id, string $key, $value): void
+    public function setMeta(int $id, string $key, $value, string $old = ''): void
     {
         $value = (string)$value;
-        if (update_comment_meta($id, $key, wp_slash($value)) !== false || $this->meta($id, $key) === $value) {
+        if (update_comment_meta($id, $key, wp_slash($value), $old) !== false || $this->meta($id, $key) === $value) {
             return;
         }
         throw new \RuntimeException('The comment meta ' . $key . ' was not stored.');
@@ -286,11 +288,12 @@ class Platform
      *
      * @param int    $id  The comment id.
      * @param string $key The meta key.
+     * @param string $old Remove only this value, when given.
      * @return void
      */
-    public function deleteMeta(int $id, string $key): void
+    public function deleteMeta(int $id, string $key, string $old = ''): void
     {
-        delete_comment_meta($id, $key);
+        delete_comment_meta($id, $key, wp_slash($old));
     }
 
     /**
@@ -460,22 +463,46 @@ class Platform
     }
 
     /**
-     * Comments settled before a moment ({@see Meta::DECIDED_AT}), oldest first: a query by
-     * value, run hourly by {@see Retention} over the comments settled in the last 30 days and
-     * those it has not cleaned yet.
+     * Comments whose meta holds, or starts with, a moment before another ({@see Meta::DECIDED_AT},
+     * {@see Meta::RELAYED}), oldest first: a query by value, run hourly by {@see Retention}
+     * over the comments of the last 30 days and those it has not cleaned yet. The database reads
+     * the digits a value starts with as its number.
      *
-     * @param int $before Unix seconds.
-     * @param int $limit  The most to return.
+     * @param string $key    The meta key.
+     * @param int    $before Unix seconds.
+     * @param int    $limit  The most to return.
      * @return array<int,int> Comment ids.
      */
-    public function commentIdsDecidedBefore(int $before, int $limit): array
+    public function commentIdsBefore(string $key, int $before, int $limit): array
     {
         $ids = get_comments([
             'status'       => 'any',
-            'meta_key'     => Meta::DECIDED_AT,
+            'meta_key'     => $key,
             'meta_value'   => $before,
             'meta_compare' => '<',
             'meta_type'    => 'NUMERIC',
+            'fields'       => 'ids',
+            'number'       => $limit,
+            'orderby'      => 'comment_ID',
+            'order'        => 'ASC',
+        ]);
+        return array_map('intval', is_array($ids) ? $ids : []);
+    }
+
+    /**
+     * Comments whose {@see Meta::RELAYED} carries no date yet, oldest first; run hourly by
+     * {@see Retention}, over the comments with that key.
+     *
+     * @param int $limit The most to return.
+     * @return array<int,int> Comment ids.
+     */
+    public function commentIdsRelayedWithoutADate(int $limit): array
+    {
+        $ids = get_comments([
+            'status'       => 'any',
+            'meta_key'     => Meta::RELAYED,
+            'meta_value'   => RelayedMark::DATED,
+            'meta_compare' => 'NOT REGEXP',
             'fields'       => 'ids',
             'number'       => $limit,
             'orderby'      => 'comment_ID',

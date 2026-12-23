@@ -12,9 +12,17 @@ defined('ABSPATH') || exit;
  * masked comment, the masked text a moderator was shown, the verdict and its categories
  * among them. The comment itself stays as it is.
  *
- * Hourly (WP-Cron), at most {@see BATCH} comments a run, also while moderation is switched
- * off: it removes the plugin's own data and changes no comment. A comment waiting for a
- * new revision's verdict has no {@see Meta::DECIDED_AT}, so it is never touched.
+ * The mark that the comment's text was handed to the review ({@see Meta::RELAYED}) has an end
+ * of its own, {@see DAYS} days after the handover: a report may go up to that long after the
+ * comment was settled, and a moderator may withdraw the text until then. It goes whatever
+ * became of the report, of the consent, of the key and of a withdrawal, which names the key and
+ * the item itself. A mark without a date gets one the first time a run finds it, so it goes
+ * {@see DAYS} days after that.
+ *
+ * Hourly (WP-Cron), at most {@see BATCH} comments a run of each kind, also while moderation is
+ * switched off: it removes the plugin's own data and changes no comment. Whatever a run handles
+ * no longer matches its query, so the next one goes on from there. A comment waiting for a
+ * new revision's verdict has no {@see Meta::DECIDED_AT}, so only that mark goes from it.
  */
 final class Retention
 {
@@ -24,7 +32,7 @@ final class Retention
     /** How long the data of a settled comment is kept. */
     public const DAYS = 30;
 
-    /** The most comments one run cleans. */
+    /** The most comments of each kind one run handles. */
     public const BATCH = 200;
 
     /** @var Platform */
@@ -54,20 +62,50 @@ final class Retention
     }
 
     /**
-     * One run: the data of comments settled more than {@see DAYS} days ago goes.
+     * One run: the data of comments settled more than {@see DAYS} days ago goes, and so do the
+     * marks of texts handed over more than {@see DAYS} days ago.
      *
      * @return void
      */
     public function run(): void
     {
-        $cutoff = $this->wp->now() - self::DAYS * 86400;
-        foreach ($this->wp->commentIdsDecidedBefore($cutoff, self::BATCH) as $id) {
-            try {
-                foreach (Meta::ALL as $key) {
+        $now = $this->wp->now();
+        $cutoff = $now - self::DAYS * 86400;
+        $this->each($this->wp->commentIdsBefore(Meta::DECIDED_AT, $cutoff, self::BATCH), function (int $id): void {
+            foreach (Meta::ALL as $key) {
+                if ($key !== Meta::RELAYED) {
                     $this->wp->deleteMeta($id, $key);
                 }
+            }
+        });
+        $undated = $this->wp->commentIdsRelayedWithoutADate(self::BATCH);
+        $ended = $this->wp->commentIdsBefore(Meta::RELAYED, $cutoff, self::BATCH);
+        $this->each(array_unique(array_merge($undated, $ended)), function (int $id) use ($now, $cutoff): void {
+            $mark = $this->wp->meta($id, Meta::RELAYED);
+            $at = RelayedMark::handedOverAt($mark);
+            // Only over the mark that was read: a text may be handed over again meanwhile.
+            if ($at === null && $mark !== '') {
+                $this->wp->setMeta($id, Meta::RELAYED, RelayedMark::dated($now, $mark), $mark);
+            } elseif ($at !== null && $at < $cutoff) {
+                $this->wp->deleteMeta($id, Meta::RELAYED, $mark);
+            }
+        });
+    }
+
+    /**
+     * Does a step for each comment. One comment's failure stops no other; the next run tries it
+     * again.
+     *
+     * @param array<int,int>     $ids  The comments.
+     * @param callable(int):void $step What to do.
+     * @return void
+     */
+    private function each(array $ids, callable $step): void
+    {
+        foreach ($ids as $id) {
+            try {
+                $step($id);
             } catch (\Throwable $e) {
-                // One comment's failure stops no other; the next run tries it again.
                 $this->log->failure(Log::STEP_RETENTION, $id);
             }
         }

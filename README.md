@@ -329,8 +329,8 @@ u recenzentów do końca ich okresu przechowywania, chyba że operator usunie je
 wyłączona inaczej niż na stronie ustawień (np. przez przywrócenie kopii bazy) działa tak samo:
 wycofanie wysyła najbliższy przebieg WP-Cron.
 Tekst **jednego** komentarza moderator wycofa odnośnikiem „Minos: wycofaj tekst ze
-sprawdzania” pod komentarzem na liście komentarzy (widać go do 30 dni po ocenie, dopóki
-komentarz istnieje).
+sprawdzania” pod komentarzem na liście komentarzy (widać go do 30 dni po przekazaniu tekstu,
+dopóki komentarz istnieje).
 
 **Zanim klucz zostanie zmieniony albo unieważniony, wyłącz zgodę i poczekaj na potwierdzenie.**
 Klucz wycofuje tylko teksty przekazane pod nim, a unieważniony nie wycofa niczego — teksty
@@ -383,6 +383,17 @@ również gdy moderacja jest wyłączona (ale nie gdy wtyczka jest dezaktywowana
 „Wyłączenie i usunięcie”). Sam komentarz zostaje bez zmian: wersja zamaskowana
 pozostaje opublikowana, a kolumna **Minos** pokazuje odtąd „—”. Dane komentarzy, które
 wciąż czekają na werdykt, nie są usuwane.
+
+Przy komentarzu, którego tekst wyszedł do bramy ze zgłoszeniem błędnego werdyktu, wtyczka
+zapisuje osobny znacznik (`_minos_przekazany`: czas przekazania, skrót klucza i identyfikator
+komentarza w zgłoszeniu, nigdy tekst ani sam klucz). Służy do wycofania tekstu tego jednego
+komentarza. Wtyczka usuwa go **30 dni po ostatnim przekazaniu tekstu**, a nie po rozstrzygnięciu
+komentarza — bez względu na to, co stało się ze zgłoszeniem, zgodą, kluczem i wycofaniem.
+Znika wcześniej, gdy moderator wycofa ten tekst, gdy brama potwierdzi wycofanie wszystkich
+przekazanych tekstów, gdy odpowie, że tekst nie trafił do sprawdzenia, albo razem z komentarzem.
+Usuwa go to samo cogodzinne zadanie, więc nie działa ono, gdy wtyczka jest dezaktywowana;
+zaległe znaczniki usuwa po ponownej aktywacji. Znacznik bez zapisanego czasu dostaje go przy
+pierwszym takim przebiegu i znika 30 dni po nim.
 
 Zgłoszenia błędnych werdyktów czekające na wysłanie (z tekstem komentarza tylko przy włączonej
 zgodzie) leżą w opcjach WordPressa `minos_moderation_report_*`: znikają od razu po przyjęciu

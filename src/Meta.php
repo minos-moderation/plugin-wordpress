@@ -112,7 +112,7 @@ final class Meta
 
     /**
      * When the comment was settled (unix seconds): its verdict, or the failure mode. Thirty
-     * days later every `_minos_*` key of the comment goes ({@see Retention}).
+     * days later every `_minos_*` key of the comment goes but {@see RELAYED} ({@see Retention}).
      */
     public const DECIDED_AT = '_minos_decided_at';
 
@@ -139,8 +139,9 @@ final class Meta
     public const REPORTED = '_minos_zgloszenia';
 
     /**
-     * The comment's text left the forum with a report: the fingerprint of the key it went
-     * under, a space and the report's item id. A moderator may withdraw it from the review.
+     * The comment's text left the forum with a report: when, under which key and with which
+     * item id ({@see RelayedMark}). A moderator may withdraw it from the review. It goes
+     * {@see Retention::DAYS} days after that moment, not with the other keys of the comment.
      */
     public const RELAYED = '_minos_przekazany';
 

@@ -8,6 +8,7 @@ use Minos\WordPress\Admin\ReportsScreen;
 use Minos\WordPress\Admin\SettingsPage;
 use Minos\WordPress\Log;
 use Minos\WordPress\Meta;
+use Minos\WordPress\RelayedMark;
 use Minos\WordPress\ReportQueue;
 use Minos\WordPress\ReportSender;
 use Minos\WordPress\Retention;
@@ -777,15 +778,16 @@ final class WithdrawalTest extends ReportTestCase
         $other = 'wgb2b_inny_klucz_00000000000000000';
         $id = $this->relay();
         // The earlier text went as another revision, so its record names another item.
-        $before = $this->plugin->settings->fingerprint() . ' wp:' . $id . '.7';
+        $before = RelayedMark::of($this->now, $this->plugin->settings->fingerprint(), 'wp:' . $id . '.7');
         WpStub::$meta[$id][Meta::RELAYED] = $before;
+        $this->now += 86400;
         wp_set_comment_status($id, 'hold');
         wp_set_comment_status($id, 'approve');
         self::assertCount(1, $this->waiting(), 'the scenario: a second decision about the same comment');
         self::refusal(401, 'brak_klucza');
         $this->runReports();
         self::assertSame(self::KEY, $this->page()->sanitizeKey($other));
-        self::assertSame($before, $this->field($id, Meta::RELAYED));
+        self::assertSame($before, $this->field($id, Meta::RELAYED), 'with the moment of that handover');
     }
 
     /** The first try got no answer, so its text may be there, whatever the second one gets. */

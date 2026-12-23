@@ -305,6 +305,64 @@ final class NetworkTest extends ReportTestCase
         self::assertStringContainsString('sites: 1', $this->serverLog());
     }
 
+    /** The same for the whole removal, whose first pass stops the runs. */
+    public function testARemovalWhoseListOfSitesBreaksOffStillWithdrawsAndTells(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        self::withdrawn();
+        self::withdrawn();
+        $wp = new class (WpStub::$clock) extends Platform {
+            public function eachSite(string $scope, callable $step): void
+            {
+                parent::eachSite($scope, $step);
+                throw new \RuntimeException('sekret w wyjątku');
+            }
+        };
+
+        try {
+            Uninstaller::run($wp);
+        } catch (\RuntimeException $e) {
+            // The last pass, which deletes: WordPress keeps the plugin, to be deleted again.
+        }
+
+        self::assertSame([self::key(1), self::key(2)], self::keysOfTheWithdrawals());
+        self::assertCount(1, WpStub::$mails);
+        self::assertStringNotContainsString('sekret', $this->serverLog() . WpStub::$mails[0][2]);
+    }
+
+    /** Shared rule F6: a site whose runs cannot be stopped keeps no other from stopping. */
+    public function testASiteWhoseRunsCannotBeStoppedStopsNoOther(): void
+    {
+        $this->sites([1 => 1, 2 => 1]);
+        switch_to_blog(2);
+        $this->plugin->reportSender->ensureScheduled();
+        restore_current_blog();
+        $scheduled = [];
+        add_filter('pre_http_request', static function ($answer) use (&$scheduled) {
+            switch_to_blog(2);
+            $scheduled[] = wp_next_scheduled(ReportSender::HOOK);
+            restore_current_blog();
+            return $answer;
+        });
+        self::withdrawn();
+        self::withdrawn();
+        $wp = new class (WpStub::$clock) extends Platform {
+            public function unscheduleAll(string $hook): void
+            {
+                if (WpStub::$site === 1 && WpStub::$requests === []) {
+                    throw new \RuntimeException('sekret w wyjątku');
+                }
+                parent::unscheduleAll($hook);
+            }
+        };
+
+        Uninstaller::run($wp);
+
+        self::assertSame([false, false], $scheduled);
+        self::assertStringContainsString('were not stopped', $this->serverLog());
+        self::assertStringNotContainsString('sekret', $this->serverLog());
+    }
+
     /** Shared rule F6: a site whose tables fail stops no other, and is named. */
     public function testASiteThatFailsStopsNoOther(): void
     {

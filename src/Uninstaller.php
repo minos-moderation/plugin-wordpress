@@ -38,13 +38,18 @@ final class Uninstaller
     {
         // The runs first (shared rule R7): WordPress deletes a plugin that is still active in
         // single sites of a network, where WP-Cron goes on.
-        $wp->eachSite(Platform::EVERY_SITE, static function () use ($wp): void {
-            try {
-                self::stopCron($wp);
-            } catch (\Throwable $e) {
-                $wp->serverLog('Minos: the scheduled runs of ' . $wp->siteUrl() . ' were not stopped.');
-            }
-        });
+        try {
+            $wp->eachSite(Platform::EVERY_SITE, static function () use ($wp): void {
+                try {
+                    self::stopCron($wp);
+                } catch (\Throwable $e) {
+                    $wp->serverLog('Minos: the scheduled runs of ' . $wp->siteUrl() . ' were not stopped.');
+                }
+            });
+        } catch (\Throwable $e) {
+            // The list of the sites broke off: the withdrawals and the e-mail still have to go.
+            $wp->serverLog('Minos: the scheduled runs of some sites were not stopped.');
+        }
         (new Plugin($wp))->consent->beforeUninstall();
         $wp->eachSite(Platform::EVERY_SITE, static function () use ($wp): void {
             try {

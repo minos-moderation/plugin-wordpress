@@ -297,6 +297,54 @@ final class WithdrawalTest extends ReportTestCase
         self::assertStringContainsString('Kod: brak_klucza', $this->notices());
     }
 
+    /** Asked for again meanwhile, a withdrawal keeps the moment its thirty days began. */
+    public function testAskingAgainDoesNotStartTheThirtyDaysAnew(): void
+    {
+        foreach (['refused', 'replaced'] as $why) {
+            WpStub::$options[Settings::KEY_OPTION] = self::KEY;
+            $this->relay();
+            $this->save(['report_consent' => false]);
+            if ($why === 'refused') {
+                self::refusal(401, 'brak_klucza');
+            } else {
+                WpStub::$options[Settings::KEY_OPTION] = 'wgb2b_inny_klucz_00000000000000000';
+            }
+            $this->runReports();
+            $this->now += 10 * 86400;
+            $this->save(['report_consent' => true]);
+            $this->save(['report_consent' => false]);
+            $this->now += (Retention::DAYS - 10) * 86400;
+            WpStub::$responses = [];
+            $why === 'refused' ? self::refusal(401, 'brak_klucza') : self::withdrawn();
+            $this->runReports();
+
+            self::assertSame([], $this->plugin->reports->relayed(), $why);
+            self::assertNotContains(Settings::fingerprintOf(self::KEY), array_column($this->open(), 'key'), $why);
+        }
+    }
+
+    /** The end of an old withdrawal says nothing about a text that left after its count began. */
+    public function testAnUnconfirmedEndKeepsTheRecordOfATextThatLeftLater(): void
+    {
+        $this->relay();
+        $this->save(['report_consent' => false]);
+        self::refusal(401, 'brak_klucza');
+        $this->runReports();
+        $this->now += 30;
+        $this->save(['report_consent' => true]);
+        $this->restored('Komentarz przekazany po odmowie.');
+        self::counted('przekazane');
+        $this->runReports();
+        self::assertCount(1, self::textsSent(), 'the scenario');
+
+        $this->now += Retention::DAYS * 86400;
+        self::refusal(401, 'brak_klucza');
+        $this->runReports();
+
+        self::assertSame([], $this->open(), 'the scenario: it ended');
+        self::assertSame([$this->plugin->settings->fingerprint()], array_keys($this->plugin->reports->relayed()));
+    }
+
     /** The key is back, so its count ends, and its withdrawal goes out under it. */
     public function testAKeyThatIsBackSendsItsWithdrawal(): void
     {

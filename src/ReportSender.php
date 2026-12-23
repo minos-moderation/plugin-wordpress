@@ -477,7 +477,10 @@ final class ReportSender
      * the report's text read, from the database: a consent withdrawn before that moment is seen
      * here, one withdrawn after it is sent after this request. The key works the same way: once
      * the text is recorded under it the settings form keeps it, and one replaced just before is
-     * seen here, so a text never leaves under a key that can no longer withdraw it. That last
+     * seen here. One gap is left: a form that had checked the key before that record, and
+     * stores the new one after the last look here. The text then leaves under the old key, and
+     * the next run queues that key's withdrawal and tells that it waits ({@see withdrawWhatIsLeft},
+     * {@see withoutItsKey}). That last
      * look at the key, the switch and the deactivation is taken for every report, right before
      * its request; when it says stop, the report is given back as it was.
      *

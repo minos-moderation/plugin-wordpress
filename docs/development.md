@@ -15,7 +15,8 @@ The administrator's manual is `README.md` (Polish). This page is for developers.
 | `src/Receiver.php` | The REST webhook `minos/v1/webhook`: `404` while switched off; raw body, `Signature::verify`, `WebhookPayload::parse`, dedupe. |
 | `src/Outcome.php` | Applies a verdict (on time or late) or the failure mode; verified masked writes; the held-back moderator e-mail. |
 | `src/Sweeper.php` | WP-Cron every 5 minutes: the receive timeout and due retries (at most 5 requests a run). |
-| `src/Retention.php` | WP-Cron hourly: the `_minos_*` meta of a comment settled 30 days ago goes (shared rule A8). |
+| `src/Retention.php` | WP-Cron hourly: the `_minos_*` meta of a comment settled 30 days ago goes, and the mark of a text handed over 30 days ago (shared rule A8). |
+| `src/RelayedMark.php` | The value of `_minos_przekazany`: when a comment's text was handed to the review, under which key and item id. |
 | `src/Text.php` | Plain text for the gateway (strip, keep `title`/`alt` text, block tags as line breaks, decode, trim, cut at 3000), link domains, whether a masked text fits, and back to safe HTML. |
 | `src/Upgrade.php` | Brings data an earlier version stored up to date, once per site (`minos_moderation_schema`). |
 | `src/Log.php` | The administrator's error log: codes and statuses, never content or secrets; the shared pause. |
@@ -139,7 +140,10 @@ Decisions worth knowing before changing anything:
 
 - **The plugin never publishes what WordPress itself would hold.** `_minos_wp_approved`
   records WordPress's decision; publishing (a verdict or fail-open) approves only when it
-  is `1`.
+  is `1`. It is `0` as well for a comment created over the REST API with `status: hold` for
+  somebody else (`Submission::onRestInsertComment`; the plugin moderates by the comment's
+  author, and core lets only a moderator name a status): sent and annotated, published by a
+  person alone.
 - **A person's decision stands.** A comment that is no longer held when the verdict comes
   keeps its status; only the verdict is recorded, and its `wsparcie` as the support cue
   noted as one after the decision (below). A comment a person puts back on hold while it
@@ -290,6 +294,25 @@ Decisions worth knowing before changing anything:
   `_minos_decided_at` by value (`meta_compare` `<`), once an hour, over the comments of the
   last 30 days; a reopened revision loses the key until its own verdict. `Upgrade` step 3
   dates comments settled before the update from `_minos_held_at`.
+- **The mark of a relayed text (`_minos_przekazany`, `RelayedMark`)** is the one key with an
+  end of its own: 30 days after the handover, whatever became of the report, the consent, the
+  key or a withdrawal (a queued one names its key and item itself, and the key's record,
+  `minos_moderation_relayed_…`, has no age). A report may go up to 30 days after the decision,
+  so the mark may be written after the comment's other data went, and it stays when they go.
+  Its value is `<unix seconds> <key's fingerprint> <item id>`, written before the request: one
+  row, so the mark and its date are stored, put back (a later request the gateway refused) and
+  removed together. Another handover starts the 30 days again. Each run takes back only the
+  mark it wrote itself (`ReportSender::recordText`; two handovers within a second get different
+  moments, `RelayedMark::after`), so a refusal does not undo what another run, a moderator or a
+  deletion did meanwhile. `Retention` reads the meta table itself (`Platform::relayedMarks`,
+  oldest first, `Retention::BATCH` a run), past the comment queries, which know neither a mark
+  whose comment is gone nor a value that is not a string: marks past their end (`CAST(… AS
+  SIGNED)` reads the leading digits), without a date (`NOT REGEXP`) or dated more than a day
+  ahead. Every row it reads it removes or gives the moment of the run, so the next run reads
+  others, and a mark without a date stays at least 30 days after any handover and never for
+  good. These writes are one conditional statement each (`Platform::replaceMeta`,
+  `removeMeta`): only over the value that was read, and never a new row, which
+  `update_comment_meta` with a previous value would add.
 - **Queries by meta value.** Only `Retention` (hourly), `Upgrade` (once per site) and the
   settings page's 7-day numbers (`Stats`, each time an administrator opens Settings → Minos;
   `_minos_decided_at` ≥ a week ago, at most 2000 comments, their meta primed in one query)
@@ -332,7 +355,10 @@ Decisions worth knowing before changing anything:
   switch, the deactivation, the key and the consent are read again once the row is taken, before
   every request. A run is for the key it began with: when that one is replaced it gives the row
   back and stops, and the next run is for the new key. A request's age counts from the moment
-  its row was taken.
+  its row was taken. A withdrawal just asked for has no moment of its own (`retry_at` is `0`):
+  the run that has to send it may read a clock behind the one of the process that asked, and
+  after a deactivation no later run comes
+  (`OverlappingRunsTest::testARunWithdrawsItsTextAfterADeactivationWithAnotherClock`).
 - **The order that guards the consent** (`ReportSender::sendReport`): the report is marked as
   on its way with a text; then the consent and the text are read, from the database
   (`Settings::consentNow`); then the text is recorded as relayed and the key is read once more,
@@ -419,7 +445,7 @@ that tag added (minos-moderation/client-php#16, #17).
 | `S4c` | `ocenzurowane` on a cut post is never applied automatically | `Outcome::action` holds it (`ReceiverTest::testACensoredCutCommentIsHeldWithItsOriginal`) |
 | `S5` | a topic's title (a visible reply subject, a poll) is part of `tekst`; a title is never changed | does not apply: a WordPress comment has no title, subject or poll of its own (the post's title is not part of it and is never sent), and the plugin changes no title |
 | `S6` | an edit of a published post is reassessed (after the capacity decision) | waits for the gateway's capacity decision, as the rule says: an edit of an assessed comment is not sent (`RevisionTest::testAnEditOfAnAssessedCommentIsTheEditorsDecision`); only one that was never assessed is (S3) |
-| `S7` | a post the platform holds is sent and annotated (after the capacity decision) | a comment WordPress itself holds is sent (`_minos_wp_approved` = `0`), its verdict shown in the "Minos" column and never publishing it; `zablokowane` may mark it as spam per `blocked_mode` (`SubmissionTest::testACommentWordPressItselfHeldIsRecordedAsSuch`, `ReceiverTest::testNoVerdictPublishesACommentWordPressItselfHeld`, `testAMaskForACommentWordPressItselfHoldsLeavesItsContent`, `CommentHoldTest::testManualApprovalKeepsACommentHeldAfterASafeVerdict`) |
+| `S7` | a post the platform holds is sent and annotated (after the capacity decision) | a comment WordPress itself holds is sent (`_minos_wp_approved` = `0`), its verdict shown in the "Minos" column and never publishing it; `zablokowane` may mark it as spam per `blocked_mode` (`SubmissionTest::testACommentWordPressItselfHeldIsRecordedAsSuch`, `ReceiverTest::testNoVerdictPublishesACommentWordPressItselfHeld`, `testAMaskForACommentWordPressItselfHoldsLeavesItsContent`, `CommentHoldTest::testManualApprovalKeepsACommentHeldAfterASafeVerdict`); so is one created on hold over the REST API (`CommentHoldTest::testAHoldAskedForWithANewCommentStands`, `SubmissionTest::testAHoldAskedForWithANewCommentStands`) |
 | `A1` | the digest of the sent text is checked before applying | `_minos_sent_hash` of `Text::cut(Text::plain(...))`, the same normalisation at sending and before every verdict (`Outcome::readsAsSent`); a mismatch reopens the next revision (`RevisionTest::testAVerdictForATextTheCommentNoLongerHasIsNeverApplied`, `LateVerdictTest::testTheSupportCueOfATextChangedOnTheQuietIsRecorded`) |
 | `A2a` | a mask has the sent length and differs only in `█` | `Text::maskFits` (`TextTest::testAMaskFitsOnlyAsTheSentTextWithCharactersTurnedIntoBlocks`, `ReceiverTest::testAMaskThatDoesNotFitTheSentTextIsHeldWithTheMaskKept`) |
 | `A2b` | what was sent is what is stored | `Outcome::replaceWithMasked` checks `_minos_sent_chars`, `_minos_sent_hash` and `Text::isPlain` (`ReceiverTest::testAMaskedTextForAnEditedCommentIsNotPublished`, `testACensoredCommentWithMarkupIsHeldWithTheMaskInTheColumn`) |
@@ -431,7 +457,7 @@ that tag added (minos-moderation/client-php#16, #17).
 | `A5` | a hold is the platform's own state | `pre_comment_approved` → `0`, WordPress's moderation queue; no copy of the comment (`CommentHoldTest::testTheDecisionOfTheLastRunIsWordPressesOwnAndAVerdictNeverPublishesPastIt`, `SubmissionTest::testANewCommentIsHeldAndSentToTheGatewayOnce`) |
 | `A6` | a late verdict also applies to a post the failure mode held | `Outcome::timedOut` marks a comment it held (`_minos_auto_held`), `Outcome::awaitsVerdict` accepts it, and `Outcome::verdict` takes the on-time path, with one e-mail to the moderator (`Outcome::hold`) and no second failure mode; a person's status change (`Outcome::onStatusChange`), an edit (`Submission::reopen`) and a verdict end the mark (`LateVerdictTest::testALateVerdictAppliesToACommentTheFailureModeHeld`, `testALateSafeVerdictPublishesNothingWordPressItselfHeld`, `testALateVerdictThatDecidesNothingAppliesNoSecondFailureMode`, `testAModeratorsHoldStandsAgainstALateVerdict`, `testAModeratorsDecisionAfterAFailClosedTimeoutStands`, `testALateVerdictForATextEditedAfterTheTimeoutChangesNothing`, `FailureIsolationTest::testALateVerdictOnAHeldCommentThatFailsIsFinishedByTheRedelivery`, `StatusAndMailTest::testALateVerdictPublishesACommentTheFailureModeHeldAndNobodyTouched`) |
 | `A7` | `wsparcie` is an active signal for moderators, also after a person's decision, never an automatic removal; a mask is still published | "The support cue" above: the "Minos" column and the comments screen's notice, the moderator's e-mail for a held comment, never spam or unpublished by the plugin, recorded after a decision too (`ReceiverTest::testABlockedCommentWithTheSupportCueIsHeldNeverMarkedAsSpam`, `testTheModeratorsEmailWithTheSupportCueNeverGoesToTheCommentsAuthor`, `LateVerdictTest::testALateVerdictWithTheSupportCueLeavesThePublicationInPlace`, `testALateSupportCueAfterAModeratorsApprovalIsASignalAndNothingElse`, `testTheSupportCueOfAnEarlierRevisionKeepsALaterFailOpenPublicationPublished`, `EndToEndTest::testALateSupportCueAfterAModeratorsApprovalIsRecordedOnceOverHttp`) |
-| `A8` | the plugin's own data (the original, the verdicts) is kept 30 days; the platform's records follow the forum's rules | `Retention`, hourly, also while switched off, 30 days after `_minos_decided_at`; the README names what stays (the comment, its masked version) and that deactivation pauses it (`RetentionTest::testTheDataOfASettledCommentGoesThirtyDaysAfterItWasSettled`, `testItRunsWhileModerationIsOffAndAtMostABatchARun`, `QueryTest::testRetentionComparesTheSettlementMomentAsANumber`). A waiting report goes 30 days after the decision whatever its state, unless its request is on the way (`ReportSender::forgetOld`, `ReportSenderTest::testAReportOnItsWayIsNotForgottenForItsAge`) |
+| `A8` | the plugin's own data (the original, the verdicts) is kept 30 days; the platform's records follow the forum's rules | `Retention`, hourly, also while switched off, 30 days after `_minos_decided_at`; the README names what stays (the comment, its masked version) and that deactivation pauses it (`RetentionTest::testTheDataOfASettledCommentGoesThirtyDaysAfterItWasSettled`, `testItRunsWhileModerationIsOffAndAtMostABatchARun`, `QueryTest::testRetentionComparesTheSettlementMomentAsANumber`). The mark that a text was relayed goes 30 days after the handover (`RelayedMarkTest`, `QueryTest::testRetentionFindsTheMarksPastTheirEndAndTheOnesItHasToDate`). A waiting report goes 30 days after the decision whatever its state, unless its request is on the way (`ReportSender::forgetOld`, `ReportSenderTest::testAReportOnItsWayIsNotForgottenForItsAge`) |
 | `R1` | 0.3.0: a moderator's decision against a verdict is reported; nothing else is | `Decisions` (`transition_comment_status`, `delete_comment`), as "Reports of wrong verdicts and the consent" says (`ReportDecisionTest::testAModeratorRestoringABlockedCommentIsReportedWithTheVerdictsLabels`, `testAModeratorHidingACommentTheGatewayLetThroughIsReported`, `testACommentWithoutAVerdictIsNeverReported`, `testThePluginsOwnDecisionsAreNeverReportedEvenInAModeratorsRequest`, `testThePluginsOwnChangeOfACommentWithAVerdictIsNotReported`, `testNobodyButAModeratorReports`, `testADecisionThatAgreesWithTheGatewayOrIsNoneYetIsNotReported`, `testCommentsThatGoWithTheirPostAreNoDecisions`, `testEmptyingSpamOrTrashReportsNothingMore`, `testAVerdictOnTheBeginningOfALongCommentIsReportedOnlyWhenItBlocked`, `testSwitchedOffNoDecisionIsReported`; on the real WordPress `Integration\ReportTest::testEveryWayToHideACommentIsOneReport`, `testUndoingATrashReportsNothingAndDeletingThePostNeither`, `testThePostsAuthorIsNoModerator`). What WordPress cannot tell, as in phpBB: why a moderator removed a comment, and another plugin's status change in a moderator's request; a held `ocenzurowane` a moderator approves is no report (R1 names only the block and the hide) |
 | `R2` | 0.3.0: what a report carries: the item id, `wersja`, the two labels, the profile | `Outcome::verdict` keeps `_minos_wersja` and this verdict's categories, `Submission::entry` `_minos_profil`; `Decisions::report`, `ReportSender::body` (`ReportSenderTest::testWithoutTheConsentTheRequestCarriesLabelsOnly`, `ReportDecisionTest::testTheReportNamesTheRevisionTheVerdictWasFor`, `testAReportHoldsNothingAboutThePeople`) |
 | `R3` | 0.3.0: the text only behind a consent that is off by default, read when the report is sent | `report_consent` in `Settings::defaults` (off; only `true` counts); `Decisions::assessedText` (the digest of A1); `ReportSender::sendReport` reads the consent from the database after it marked the report as on its way; the texts of the settings page (`WithdrawalTest::testTheConsentIsOffOnAFreshInstallAfterAnUpdateAndForAnythingButTrue`, `testTheSettingsPageSaysWhatIsSentAndTheBoxIsUnchecked`, `ReportDecisionTest::testTheTextIsKeptOnlyWithTheConsentAndOnlyAsItWasAssessed`, `ReportSenderTest::testWithTheConsentTheAssessedTextGoes`, `testTheConsentIsReadWhenTheReportIsSentPastWhatThisRequestReadBefore`, `testAConsentWithdrawnAtTheLastMomentStopsTheText`, `testAFilterMayRefuseTheConsentNeverGiveIt`, `testAFailedReadIsNoWithdrawalAndSendsNothing`, `OverlappingRunsTest::testATextTheWithdrawalDeletedStaysDeletedWhenTheConsentIsBack`, `testATextWithdrawnAfterItsReportWasTakenDoesNotLeave`, `testWhatChangesOnceAReportIsTakenStopsItsRequest`, `Integration\ReportTest::testTheConsentIsReadFromTheDatabaseWhenTheReportGoes`, `testWithoutTheConsentNoTextIsStoredOrSent`, `EndToEndTest::testTheTextReachesTheReviewOnlyWithTheConsentAndLeavesItWithTheConsent`) |

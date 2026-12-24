@@ -169,9 +169,12 @@ final class Submission
     }
 
     /**
-     * `rest_insert_comment` action: the REST API inserts without `comment_post`. For an update
-     * it is the one place that shows a person asked for a hold: WordPress fires no transition
-     * when the comment is held already, by the plugin or by the edit in the same request.
+     * `rest_insert_comment` action: the REST API inserts without `comment_post`. It is the one
+     * place that shows a person asked for a hold: WordPress fires no transition when the
+     * comment is held already, by the plugin or by the edit in the same request. A comment
+     * created on hold is sent like one WordPress itself holds ({@see Meta::WP_APPROVED} is `0`):
+     * its verdict annotates it, and neither that nor the failure mode publishes it. Only who may
+     * moderate comments can ask for a status, so the comment is one written for somebody else.
      *
      * @param object $comment  The `WP_Comment`.
      * @param mixed  $request  The `WP_REST_Request`.
@@ -180,12 +183,17 @@ final class Submission
      */
     public function onRestInsertComment($comment, $request, $creating): void
     {
-        if ($creating === true && is_object($comment) && isset($comment->comment_ID)) {
+        if (!is_object($comment) || !isset($comment->comment_ID)) {
+            return;
+        }
+        $hold = $request instanceof \WP_REST_Request
+            && in_array((string)$request->get_param('status'), ['hold', '0'], true);
+        if ($creating === true) {
+            if ($hold && $this->held !== null) {
+                $this->held = 0;
+            }
             $this->start((int)$comment->comment_ID, $comment->comment_approved ?? null);
-        } elseif ($creating === false && is_object($comment) && isset($comment->comment_ID)
-            && $request instanceof \WP_REST_Request
-            && in_array((string)$request->get_param('status'), ['hold', '0'], true)
-            && (string)($comment->comment_approved ?? '') === '0') {
+        } elseif ($creating === false && $hold && (string)($comment->comment_approved ?? '') === '0') {
             $this->outcome->heldByPerson((int)$comment->comment_ID);
         }
     }

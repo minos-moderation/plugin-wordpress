@@ -262,7 +262,9 @@ final class ReportQueue
                 // Which request to withdraw this is: an answer to an earlier one ends that one.
                 'asked'      => self::token(),
                 'created'    => $this->wp->now(),
-                'retry_at'   => $this->wp->now(),
+                // Due at any moment: the run that has to send it, maybe the last one, may read
+                // a clock that is behind this process's.
+                'retry_at'   => 0,
                 'started'    => 0,
                 'attempts'   => 0,
                 'http'       => $open ? ($before['http'] ?? null) : null,

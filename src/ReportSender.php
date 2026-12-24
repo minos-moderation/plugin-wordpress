@@ -363,8 +363,9 @@ final class ReportSender
         // Only the gateway's own confirmation ends it: a page served in its place does not.
         $confirmed = $answer['status'] === 200 && ($answer['data']['wycofano'] ?? null) === true;
         if ($confirmed && ($textOut || $this->queue->textInFlight())) {
-            // A text on its way may reach the review after this: asked for again once it has.
-            $this->answered($name, $row, ['retry_at' => $this->wp->now()]);
+            // A text on its way may reach the review after this: asked for again once it has, by
+            // the run that sent it, whose clock may be behind this one ({@see ReportQueue::withdraw}).
+            $this->answered($name, $row, ['retry_at' => 0]);
             return self::WAIT;
         }
         if ($confirmed) {
@@ -497,6 +498,7 @@ final class ReportSender
         $key = Settings::fingerprintOf($apiKey);
         $text = '';
         $relayedBefore = '';
+        $mark = '';
         if ($report['text_out'] === true) {
             $consent = $this->settings->consentNow();
             $now = $this->queue->row($name);
@@ -519,9 +521,11 @@ final class ReportSender
         }
         if ($text !== '') {
             $this->textSent = true;
+            $this->wp->forgetCachedComment($commentId);
             $relayedBefore = $this->wp->meta($commentId, Meta::RELAYED);
             if ($this->wp->comment($commentId) !== null) {
-                $this->wp->setMeta($commentId, Meta::RELAYED, $key . ' ' . $item);
+                $mark = RelayedMark::after($relayedBefore, $this->wp->now(), $key, $item);
+                $this->wp->setMeta($commentId, Meta::RELAYED, $mark);
             }
         }
         $answer = $this->post(self::REPORT_PATH, $apiKey, self::body($report, $text), self::TIMEOUT_S,
@@ -529,7 +533,7 @@ final class ReportSender
         $end = $this->recordAnswer($name, $report, $answer);
         if ($text !== '') {
             try {
-                $this->recordText($name, $report, $answer, $key, $relayedBefore);
+                $this->recordText($name, $report, $answer, $key, $mark, $relayedBefore);
             } catch (\Throwable $e) {
                 // The text counts as relayed, as it did when it left.
                 $this->log->failure(Log::STEP_WITHDRAWAL, $commentId);
@@ -577,16 +581,22 @@ final class ReportSender
      * says otherwise: it checks a report before it relays the text, so its own `4xx` relayed
      * nothing, while no answer, a `5xx` or a proxy's page may hide that it did. However the
      * request ended, a withdrawal that was sent before it did is sent again (shared rule R6).
+     * When this text did not get there, the comment's mark is again what it was, with the moment
+     * of the handover before this one, but only while the mark is the one this run wrote: another
+     * run may have handed the text over since, a moderator may have withdrawn it, and the comment
+     * may be gone.
      *
      * @param string              $name          The report's option.
      * @param array<string,mixed> $report        The report.
      * @param array<string,mixed> $answer        What {@see post} answered.
      * @param string              $key           The fingerprint of the key it went under.
-     * @param string              $relayedBefore The comment's {@see Meta::RELAYED} before.
+     * @param string              $mark          The {@see Meta::RELAYED} this run wrote, or '' when the
+     *     comment was gone: then none is there to undo.
+     * @param string              $relayedBefore The comment's before it, or '' for none.
      * @return void
      * @throws \RuntimeException When it is not stored; then the text counts as relayed.
      */
-    private function recordText(string $name, array $report, array $answer, string $key, string $relayedBefore): void
+    private function recordText(string $name, array $report, array $answer, string $key, string $mark, string $relayedBefore): void
     {
         $commentId = (int)$report['comment'];
         $this->queue->askAgainSince((string)$report['item'], $key, (int)$report['started']);
@@ -598,9 +608,9 @@ final class ReportSender
         }
         $this->queue->settleRelayed($key, $name, false);
         if ($relayedBefore === '') {
-            $this->wp->deleteMeta($commentId, Meta::RELAYED);
-        } elseif ($this->wp->comment($commentId) !== null) {
-            $this->wp->setMeta($commentId, Meta::RELAYED, $relayedBefore);
+            $this->wp->removeMeta($commentId, Meta::RELAYED, $mark);
+        } else {
+            $this->wp->replaceMeta($commentId, Meta::RELAYED, $relayedBefore, $mark);
         }
     }
 

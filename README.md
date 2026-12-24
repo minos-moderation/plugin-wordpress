@@ -133,7 +133,9 @@ Zasady, które obowiązują zawsze:
 
 - **Wtyczka nie publikuje komentarza, który WordPress sam by wstrzymał.** Jeśli ustawienia
   dyskusji wymagają ręcznego zatwierdzania, komentarz zostaje w moderacji także po
-  werdykcie „bezpieczne” — Minos dodaje kontrolę, nigdy jej nie usuwa.
+  werdykcie „bezpieczne” — Minos dodaje kontrolę, nigdy jej nie usuwa. Tak samo komentarz,
+  który ktoś z prawem moderacji (także integracja) tworzy za inną osobę przez REST API od razu
+  jako wstrzymany (`status: hold`): zostaje oceniony, ale opublikować może go tylko człowiek.
 - **Decyzja człowieka wygrywa.** Jeśli moderator zatwierdził, usunął albo oznaczył
   komentarz jako spam, zanim przyszedł werdykt, wtyczka tylko zapisuje werdykt. Komentarz,
   który moderator sam wstrzymał z powrotem (np. po zatwierdzeniu albo po przywróceniu
@@ -327,8 +329,8 @@ u recenzentów do końca ich okresu przechowywania, chyba że operator usunie je
 wyłączona inaczej niż na stronie ustawień (np. przez przywrócenie kopii bazy) działa tak samo:
 wycofanie wysyła najbliższy przebieg WP-Cron.
 Tekst **jednego** komentarza moderator wycofa odnośnikiem „Minos: wycofaj tekst ze
-sprawdzania” pod komentarzem na liście komentarzy (widać go do 30 dni po ocenie, dopóki
-komentarz istnieje).
+sprawdzania” pod komentarzem na liście komentarzy (widać go do 30 dni po przekazaniu tekstu,
+dopóki komentarz istnieje).
 
 **Zanim klucz zostanie zmieniony albo unieważniony, wyłącz zgodę i poczekaj na potwierdzenie.**
 Klucz wycofuje tylko teksty przekazane pod nim, a unieważniony nie wycofa niczego — teksty
@@ -381,6 +383,20 @@ również gdy moderacja jest wyłączona (ale nie gdy wtyczka jest dezaktywowana
 „Wyłączenie i usunięcie”). Sam komentarz zostaje bez zmian: wersja zamaskowana
 pozostaje opublikowana, a kolumna **Minos** pokazuje odtąd „—”. Dane komentarzy, które
 wciąż czekają na werdykt, nie są usuwane.
+
+Przy komentarzu, którego tekst wyszedł do bramy ze zgłoszeniem błędnego werdyktu, wtyczka
+zapisuje osobny znacznik (`_minos_przekazany`: czas przekazania, skrót klucza i identyfikator
+komentarza w zgłoszeniu, nigdy tekst ani sam klucz). Służy do wycofania tekstu tego jednego
+komentarza. Wtyczka trzyma go **30 dni od ostatniego przekazania tekstu**, a nie od rozstrzygnięcia
+komentarza — bez względu na to, co stało się ze zgłoszeniem, zgodą, kluczem i wycofaniem.
+Znika wcześniej, gdy moderator wycofa ten tekst, gdy brama potwierdzi wycofanie wszystkich
+przekazanych tekstów, gdy odpowie, że tekst nie trafił do sprawdzenia, albo razem z komentarzem.
+Usuwa go to samo cogodzinne zadanie WP-Cron, w pierwszym przebiegu po upływie tego czasu (gdy
+zaległych jest więcej niż 200 — w kolejnych), a przy dezaktywowanej wtyczce dopiero po jej
+ponownej aktywacji. Usunięcie wtyczki kasuje wszystkie znaczniki od razu. Znacznik bez
+zapisanego czasu (albo z czasem z przyszłości, gdy zegar serwera był zły) dostaje bieżący czas
+w pierwszym takim przebiegu i znika 30 dni po nim, a zapis, który nie wskazuje żadnego tekstu,
+jest w nim usuwany.
 
 Zgłoszenia błędnych werdyktów czekające na wysłanie (z tekstem komentarza tylko przy włączonej
 zgodzie) leżą w opcjach WordPressa `minos_moderation_report_*`: znikają od razu po przyjęciu

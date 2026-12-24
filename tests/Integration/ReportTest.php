@@ -303,6 +303,51 @@ final class ReportTest extends IntegrationTestCase
         self::assertSame(['wp:' . $second], array_keys($this->review()));
     }
 
+    /** Another process deletes the comment: what this one read before does not make it a mark. */
+    public function testACommentDeletedByAnotherProcessGetsNoMark(): void
+    {
+        global $wpdb;
+        $this->startGateway(['report_consent' => true]);
+        foreach (['before the run' => false, 'during a refused request' => true] as $when => $during) {
+            wp_set_current_user(0);
+            $id = $this->assessed('zablokowane', 'Komentarz testowy, który zniknie: ' . $when . '.');
+            wp_set_comment_status($id, 'approve');
+            $delete = static function () use ($wpdb, $id): void {
+                $wpdb->delete($wpdb->commentmeta, ['comment_id' => $id]);
+                $wpdb->delete($wpdb->comments, ['comment_ID' => $id]);
+            };
+            if ($during) {
+                do_action(ReportSender::HOOK);
+                self::assertNotNull(self::stored($id, Meta::RELAYED), 'the scenario: an earlier handover');
+                wp_set_comment_status($id, 'hold');
+                wp_set_comment_status($id, 'approve');
+            }
+            self::assertNotNull(get_comment($id));
+            self::assertNotSame('', get_comment_meta($id, Meta::STATUS, true), 'the scenario: read by this process');
+            $asked = 0;
+            $refuse = static function ($answer, $args, $url) use ($delete, $during, &$asked) {
+                if (parse_url($url, PHP_URL_PATH) !== ReportSender::REPORT_PATH) {
+                    return $answer;
+                }
+                $asked++;
+                if ($during) {
+                    $delete();
+                }
+                return ['headers' => [], 'cookies' => [], 'filename' => null, 'response' => ['code' => $during ? 403 : 200, 'message' => ''],
+                    'body' => $during ? '{"blad":{"kod":"profil_niedozwolony","komunikat":"odmowa"}}' : '{"zliczone":true,"przekazanie":"przekazane"}'];
+            };
+            if (!$during) {
+                $delete();
+            }
+            add_filter('pre_http_request', $refuse, 10, 3);
+            do_action(ReportSender::HOOK);
+            remove_filter('pre_http_request', $refuse, 10);
+
+            self::assertSame(1, $asked, $when);
+            self::assertNull(self::stored($id, Meta::RELAYED), $when);
+        }
+    }
+
     /** Shared rule R7: `uninstall.php` empties the review while the key is there. */
     public function testUninstallWithdrawsEverythingFirstAndTellsWhenItCouldNot(): void
     {
